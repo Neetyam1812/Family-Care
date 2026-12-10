@@ -277,6 +277,7 @@ class RealtimeSyncService {
       switch (event.type) {
         case 'MEDICINE':
           await MedicineService.fetchMedicines();
+          await NotificationService.rescheduleAll();
           break;
         case 'APPOINTMENT':
           await AppointmentService.fetchAppointments();

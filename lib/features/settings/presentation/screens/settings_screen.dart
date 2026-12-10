@@ -890,6 +890,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     await NotificationService.rescheduleAll();
                   },
                 ),
+                if (AuthService.currentUser.isAdmin) ...[
+                  const Divider(height: 1, indent: 60),
+                  ValueListenableBuilder<String>(
+                    valueListenable: SettingsService.alarmScopeNotifier,
+                    builder: (context, scope, _) {
+                      final isMine = scope == 'MINE';
+                      return SwitchListTile(
+                        secondary: const Icon(
+                          Icons.person_pin_circle_outlined,
+                          color: AppColors.secondaryTeal,
+                        ),
+                        title: Text(
+                          'Alarm Only for My Medicines',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: textColor,
+                          ),
+                        ),
+                        subtitle: Text(
+                          isMine
+                              ? 'Rings only for your own linked medicines'
+                              : 'Rings for all family medicines (default)',
+                          style: TextStyle(fontSize: 12, color: subtextColor),
+                        ),
+                        value: isMine,
+                        activeThumbColor: AppColors.secondaryTeal,
+                        onChanged: (val) async {
+                          DeviceUtils.hapticSelection();
+                          await SettingsService.setAlarmScope(
+                            val ? 'MINE' : 'FAMILY',
+                          );
+                          await NotificationService.rescheduleAll();
+                        },
+                      );
+                    },
+                  ),
+                ],
                 const Divider(height: 1, indent: 60),
                 SwitchListTile(
                   secondary: const Icon(

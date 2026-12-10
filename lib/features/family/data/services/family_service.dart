@@ -131,7 +131,11 @@ class FamilyService {
       metric: existing?.metric ?? 'Synced with Portal',
       color: existing?.color ?? _palette[idx % _palette.length],
       icon: existing?.icon ?? Icons.person_rounded,
-      emergencyPhone: existing?.emergencyPhone ?? '',
+      emergencyPhone: dto['emergencyPhone']?.toString() ?? existing?.emergencyPhone ?? '',
+      email: dto['email']?.toString() ?? existing?.email,
+      phone: dto['phone']?.toString() ?? existing?.phone,
+      linkedUserId: dto['linkedUserId']?.toString() ?? existing?.linkedUserId,
+      accessStatus: (dto['accessStatus']?.toString() ?? existing?.accessStatus ?? 'NONE').toUpperCase(),
       hasTrackerBand: existing?.hasTrackerBand ?? false,
       trackerBandModel: existing?.trackerBandModel,
       batteryLevel: existing?.batteryLevel ?? 88,
@@ -151,6 +155,7 @@ class FamilyService {
     final dobStr = '${dob.year.toString().padLeft(4, '0')}-'
         '${dob.month.toString().padLeft(2, '0')}-'
         '${dob.day.toString().padLeft(2, '0')}';
+    final giveAccess = m.accessStatus == 'INVITED' || m.accessStatus == 'ACTIVE';
     return {
       'fullName': m.name.trim(),
       'relationship': m.relation.trim().isEmpty ? 'Other' : m.relation.trim(),
@@ -159,8 +164,15 @@ class FamilyService {
       'bloodType': m.bloodType.trim().isEmpty ? 'Unknown' : m.bloodType.trim(),
       'allergies': m.allergies.join(', '),
       'chronicConditions': m.condition == 'Healthy' || m.condition == 'None' ? '' : m.condition,
+      'emergencyPhone': m.emergencyPhone.trim(),
+      if (m.email != null && m.email!.trim().isNotEmpty) 'email': m.email!.trim(),
+      if (m.phone != null && m.phone!.trim().isNotEmpty) 'phone': m.phone!.trim(),
+      'giveAccess': giveAccess,
     };
   }
+
+  static final Map<String, String> _sessionInviteCodes = {};
+  static String? getInviteCodeForMember(String memberId) => _sessionInviteCodes[memberId];
 
   static Future<List<FamilyMemberModel>> fetchMembers() async {
     try {
@@ -226,11 +238,15 @@ class FamilyService {
           token: token,
         );
         if (res.isSuccess && res.data is Map) {
+          final map = Map<String, dynamic>.from(res.data as Map);
           final serverMember = _fromApiDto(
-            Map<String, dynamic>.from(res.data as Map),
+            map,
             _members.length - 1,
             existing: memberWithId,
           );
+          if (map['inviteCode'] != null && map['inviteCode'].toString().isNotEmpty) {
+            _sessionInviteCodes[serverMember.id] = map['inviteCode'].toString();
+          }
           final idx = _members.indexWhere((m) => m.id == normalizedId);
           if (idx != -1) _members[idx] = serverMember;
           migratedMemberIdMap[normalizedId] = serverMember.id;
@@ -340,11 +356,15 @@ class FamilyService {
           token: token,
         );
         if (res.isSuccess && res.data is Map) {
+          final map = Map<String, dynamic>.from(res.data as Map);
           _members[index] = _fromApiDto(
-            Map<String, dynamic>.from(res.data as Map),
+            map,
             index,
             existing: updatedMember,
           );
+          if (map['inviteCode'] != null && map['inviteCode'].toString().isNotEmpty) {
+            _sessionInviteCodes[targetId] = map['inviteCode'].toString();
+          }
           membersNotifier.value = List.from(_members);
           await _persist();
           SyncQueueService.lastOperationQueuedOffline = false;
@@ -367,6 +387,68 @@ class FamilyService {
       payload: payload,
     );
     return true;
+  }
+
+  static Future<String?> resendInvite(String memberId) async {
+    try {
+      if (!ApiClient.hasActiveEndpoint || !IdUtils.isServerId(memberId)) return null;
+      final token = await AuthService.getSessionToken();
+      if (token == null || token.isEmpty) return null;
+      final res = await ApiClient.requestDetailed(
+        ApiEndpoints.familyMemberResendInvite(memberId),
+        method: 'POST',
+        token: token,
+      );
+      if (res.isSuccess && res.data is Map) {
+        final map = Map<String, dynamic>.from(res.data as Map);
+        final idx = _members.indexWhere((m) => m.id == memberId);
+        if (idx != -1) {
+          _members[idx] = _fromApiDto(map, idx, existing: _members[idx]);
+          membersNotifier.value = List.from(_members);
+          await _persist();
+        }
+        final code = map['inviteCode']?.toString();
+        if (code != null && code.isNotEmpty) {
+          _sessionInviteCodes[memberId] = code;
+        }
+        return code;
+      }
+      lastError = res.errorMessage;
+    } catch (e) {
+      debugPrint('FamilyService.resendInvite error: $e');
+    }
+    return null;
+  }
+
+  static Future<bool> removeAppAccess(String memberId) async {
+    try {
+      _sessionInviteCodes.remove(memberId);
+      if (!ApiClient.hasActiveEndpoint || !IdUtils.isServerId(memberId)) return false;
+      final token = await AuthService.getSessionToken();
+      if (token == null || token.isEmpty) return false;
+      final res = await ApiClient.requestDetailed(
+        ApiEndpoints.familyMemberAccess(memberId),
+        method: 'DELETE',
+        token: token,
+      );
+      if (res.isSuccess && res.data is Map) {
+        final idx = _members.indexWhere((m) => m.id == memberId);
+        if (idx != -1) {
+          _members[idx] = _fromApiDto(
+            Map<String, dynamic>.from(res.data as Map),
+            idx,
+            existing: _members[idx],
+          ).copyWith(accessStatus: 'NONE');
+          membersNotifier.value = List.from(_members);
+          await _persist();
+        }
+        return true;
+      }
+      lastError = res.errorMessage;
+    } catch (e) {
+      debugPrint('FamilyService.removeAppAccess error: $e');
+    }
+    return false;
   }
 
   static Future<bool> assignCaregiver(String memberId, String caregiverName) async {

@@ -57,6 +57,10 @@ dependencies:
   permission_handler: ^13.0.2
   audioplayers: ^6.1.2
   vibration: ^3.2.1
+  flutter_tts: ^4.2.5
+  wakelock_plus: ^1.8.0
+  firebase_core: ^5.2.0
+  firebase_messaging: ^17.1.0
 
 dev_dependencies:
   flutter_test:

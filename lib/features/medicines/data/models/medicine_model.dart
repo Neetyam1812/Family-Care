@@ -13,6 +13,14 @@ class MedicineModel {
   final int totalStock;
   final int colorValue;
   final String pharmacyPhone;
+  final String frequencyType; // 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM'
+  final String? startDate; // yyyy-MM-dd
+  final int? durationDays; // null = ongoing
+  final String? endDate; // yyyy-MM-dd
+  final List<int> weekDays; // 1=Mon ... 7=Sun
+  final int? monthDay; // 1-31
+  final int? customIntervalDays;
+  final List<String> customDates; // yyyy-MM-dd list
 
   bool get isLowStock => totalStock > 0 && remainingStock <= 5;
 
@@ -117,7 +125,185 @@ class MedicineModel {
     this.totalStock = 0,
     this.colorValue = 0xFF2563EB,
     this.pharmacyPhone = '',
+    this.frequencyType = 'DAILY',
+    this.startDate,
+    this.durationDays,
+    this.endDate,
+    this.weekDays = const [],
+    this.monthDay,
+    this.customIntervalDays,
+    this.customDates = const [],
   });
+
+  static String formatDateOnly(DateTime d) =>
+      '${d.year.toString().padLeft(4, '0')}-'
+      '${d.month.toString().padLeft(2, '0')}-'
+      '${d.day.toString().padLeft(2, '0')}';
+
+  static DateTime? parseDateOnly(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    final parsed = DateTime.tryParse(raw.trim());
+    if (parsed == null) return null;
+    return DateTime(parsed.year, parsed.month, parsed.day);
+  }
+
+  static String? computeEndDate(String? startDateStr, int? durationDays) {
+    if (durationDays == null || durationDays <= 0) return null;
+    final start = parseDateOnly(startDateStr) ??
+        DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day);
+    final end = start.add(Duration(days: durationDays - 1));
+    return formatDateOnly(end);
+  }
+
+  static List<int> _parseWeekDays(dynamic raw) {
+    if (raw is List) {
+      return raw
+          .map((e) => e is num ? e.toInt() : int.tryParse(e.toString()))
+          .whereType<int>()
+          .where((n) => n >= 1 && n <= 7)
+          .toSet()
+          .toList()
+        ..sort();
+    }
+    if (raw is String && raw.trim().isNotEmpty) {
+      return raw
+          .split(',')
+          .map((s) => int.tryParse(s.trim()))
+          .whereType<int>()
+          .where((n) => n >= 1 && n <= 7)
+          .toSet()
+          .toList()
+        ..sort();
+    }
+    return const [];
+  }
+
+  static List<String> _parseCustomDates(dynamic raw) {
+    if (raw is List) {
+      return raw.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList();
+    }
+    if (raw is String && raw.trim().isNotEmpty) {
+      return raw.split(',').map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
+    }
+    return const [];
+  }
+
+  bool isDueOn(DateTime date) {
+    final day = DateTime(date.year, date.month, date.day);
+    final start = parseDateOnly(startDate);
+    final end = parseDateOnly(endDate) ??
+        (start != null && durationDays != null && durationDays! > 0
+            ? start.add(Duration(days: durationDays! - 1))
+            : null);
+
+    if (start != null && day.isBefore(start)) return false;
+    if (end != null && day.isAfter(end)) return false;
+
+    final freq = frequencyType.trim().toUpperCase();
+    switch (freq) {
+      case 'WEEKLY':
+        if (weekDays.isEmpty) return true;
+        return weekDays.contains(day.weekday);
+      case 'MONTHLY':
+        final target = monthDay ?? start?.day ?? day.day;
+        final daysInMonth = DateTime(day.year, day.month + 1, 0).day;
+        final effectiveDay = target > daysInMonth ? daysInMonth : target;
+        return day.day == effectiveDay;
+      case 'CUSTOM':
+        if (customDates.isNotEmpty) {
+          return customDates.contains(formatDateOnly(day));
+        }
+        final interval = (customIntervalDays ?? 1) < 1 ? 1 : (customIntervalDays ?? 1);
+        final anchor = start ?? day;
+        final diff = day.difference(anchor).inDays;
+        return diff >= 0 && diff % interval == 0;
+      case 'DAILY':
+      default:
+        return true;
+    }
+  }
+
+  bool get isCourseCompleted {
+    final end = parseDateOnly(endDate) ??
+        (parseDateOnly(startDate) != null && durationDays != null && durationDays! > 0
+            ? parseDateOnly(startDate)!.add(Duration(days: durationDays! - 1))
+            : null);
+    if (end == null) return false;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    return today.isAfter(end);
+  }
+
+  int? get totalDays {
+    final start = parseDateOnly(startDate);
+    final end = parseDateOnly(endDate);
+    if (durationDays != null && durationDays! > 0) return durationDays;
+    if (start != null && end != null && !end.isBefore(start)) {
+      return end.difference(start).inDays + 1;
+    }
+    return null;
+  }
+
+  int? get currentDay {
+    final total = totalDays;
+    if (total == null) return null;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final start = parseDateOnly(startDate) ?? today;
+    final dayNum = today.difference(start).inDays + 1;
+    if (dayNum < 1) return 1;
+    if (dayNum > total) return total;
+    return dayNum;
+  }
+
+  int? get daysLeft {
+    final total = totalDays;
+    if (total == null) return null;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final start = parseDateOnly(startDate) ?? today;
+    final end = parseDateOnly(endDate) ?? start.add(Duration(days: total - 1));
+    final diff = end.difference(today).inDays;
+    if (diff < 0) return 0;
+    return diff;
+  }
+
+  String get scheduleLabel {
+    final freq = frequencyType.trim().toUpperCase();
+    final total = totalDays;
+    final durationPart = total != null ? '$total days' : 'Ongoing';
+
+    if (freq == 'WEEKLY') {
+      const names = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+      final daysText = weekDays.isEmpty
+          ? 'Every week'
+          : weekDays.where((d) => d >= 1 && d <= 7).map((d) => names[d]).join(', ');
+      if (total != null && total % 7 == 0) {
+        final weeks = total ~/ 7;
+        return 'Weekly • $daysText • $weeks ${weeks == 1 ? 'week' : 'weeks'}';
+      }
+      return 'Weekly • $daysText • $durationPart';
+    }
+
+    if (freq == 'MONTHLY') {
+      final d = monthDay ?? parseDateOnly(startDate)?.day ?? 1;
+      if (total != null && total >= 28) {
+        final months = (total / 30).round().clamp(1, 120);
+        return 'Monthly • Day $d • $months ${months == 1 ? 'month' : 'months'}';
+      }
+      return 'Monthly • Day $d • $durationPart';
+    }
+
+    if (freq == 'CUSTOM') {
+      if (customDates.isNotEmpty) {
+        return 'Custom • ${customDates.length} dates';
+      }
+      final interval = customIntervalDays ?? 2;
+      return 'Every $interval days • $durationPart';
+    }
+
+    return 'Daily • $durationPart';
+  }
 
   factory MedicineModel.fromJson(Map<String, dynamic> json) {
     final rawSlot = json['slot']?.toString();
@@ -150,6 +336,20 @@ class MedicineModel {
           : int.tryParse(json['colorValue']?.toString() ?? '0xFF2563EB') ??
                 0xFF2563EB,
       pharmacyPhone: json['pharmacyPhone']?.toString() ?? '',
+      frequencyType: (json['frequencyType']?.toString() ?? 'DAILY').toUpperCase(),
+      startDate: json['startDate']?.toString(),
+      durationDays: json['durationDays'] is num
+          ? (json['durationDays'] as num).toInt()
+          : int.tryParse(json['durationDays']?.toString() ?? ''),
+      endDate: json['endDate']?.toString(),
+      weekDays: _parseWeekDays(json['weekDays']),
+      monthDay: json['monthDay'] is num
+          ? (json['monthDay'] as num).toInt()
+          : int.tryParse(json['monthDay']?.toString() ?? ''),
+      customIntervalDays: json['customIntervalDays'] is num
+          ? (json['customIntervalDays'] as num).toInt()
+          : int.tryParse(json['customIntervalDays']?.toString() ?? ''),
+      customDates: _parseCustomDates(json['customDates']),
     );
   }
 
@@ -170,6 +370,14 @@ class MedicineModel {
       'totalStock': totalStock,
       'colorValue': colorValue,
       'pharmacyPhone': pharmacyPhone,
+      'frequencyType': frequencyType,
+      'startDate': startDate,
+      'durationDays': durationDays,
+      'endDate': endDate,
+      'weekDays': weekDays,
+      'monthDay': monthDay,
+      'customIntervalDays': customIntervalDays,
+      'customDates': customDates,
     };
   }
 
@@ -188,6 +396,14 @@ class MedicineModel {
     int? totalStock,
     int? colorValue,
     String? pharmacyPhone,
+    String? frequencyType,
+    String? startDate,
+    int? durationDays,
+    String? endDate,
+    List<int>? weekDays,
+    int? monthDay,
+    int? customIntervalDays,
+    List<String>? customDates,
   }) {
     return MedicineModel(
       id: id ?? this.id,
@@ -204,6 +420,14 @@ class MedicineModel {
       totalStock: totalStock ?? this.totalStock,
       colorValue: colorValue ?? this.colorValue,
       pharmacyPhone: pharmacyPhone ?? this.pharmacyPhone,
+      frequencyType: frequencyType ?? this.frequencyType,
+      startDate: startDate ?? this.startDate,
+      durationDays: durationDays ?? this.durationDays,
+      endDate: endDate ?? this.endDate,
+      weekDays: weekDays ?? this.weekDays,
+      monthDay: monthDay ?? this.monthDay,
+      customIntervalDays: customIntervalDays ?? this.customIntervalDays,
+      customDates: customDates ?? this.customDates,
     );
   }
 }

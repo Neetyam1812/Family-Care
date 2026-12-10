@@ -136,9 +136,9 @@ class _AiPrescriptionScannerModalState extends State<AiPrescriptionScannerModal>
       DeviceUtils.hapticMedium();
       final XFile? pickedFile = await _picker.pickImage(
         source: source,
-        imageQuality: 92,
-        maxWidth: 1920,
-        maxHeight: 1920,
+        imageQuality: 85,
+        maxWidth: 1280,
+        maxHeight: 1280,
       );
 
       if (pickedFile == null) return;
@@ -192,7 +192,13 @@ class _AiPrescriptionScannerModalState extends State<AiPrescriptionScannerModal>
           : (result.form ?? '1 dose');
       _dosageController.text = dosageText;
 
-      _instructionsController.text = 'Take as directed by your doctor';
+      _instructionsController.text =
+          result.instructions ?? 'Take as directed by your doctor';
+      if (result.instructions != null &&
+          result.instructions!.toLowerCase().contains('bedtime')) {
+        _selectedSlot = 'Night';
+        _selectedTime = MedicineService.defaultTimeOfDayForSlot('Night');
+      }
       _expiryController.text = result.expiry ?? '';
       _candidateNames = result.candidateNames;
 

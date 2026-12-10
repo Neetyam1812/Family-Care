@@ -1,6 +1,8 @@
+import 'dart:async' show unawaited;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:familycare/core/network/api_client.dart';
+import 'package:familycare/core/network/fcm_service.dart';
 import 'package:familycare/theme/app_theme.dart';
 import 'package:familycare/screens/splash_screen.dart';
 import 'package:familycare/services/theme_service.dart';
@@ -78,11 +80,12 @@ void main() async {
       // 5. Bluetooth band service init (after family and vitals services)
       await _safeInit('BluetoothBandService', () => BluetoothBandService.init());
 
-      // 6. Initial replay of sync queue
+      // 6. Initial replay of sync queue & FCM registration
       await _safeInit(
         'SyncQueueService.processQueue',
         () => SyncQueueService.processQueue(),
       );
+      unawaited(FcmService.init());
     }
   } catch (e, stack) {
     debugPrint('Fatal error during startup initialization: $e\n$stack');
@@ -125,6 +128,11 @@ class _FamilyCareAppState extends State<FamilyCareApp>
     if (state == AppLifecycleState.resumed) {
       if (AuthService.currentUser.id.isNotEmpty) {
         SyncQueueService.processQueue();
+        unawaited(
+          MedicineService.reloadFromStorage()
+              .then((_) => MedicineService.fetchMedicines())
+              .then((_) => NotificationService.rescheduleAll()),
+        );
       }
       BluetoothBandService.onAppResume();
     }

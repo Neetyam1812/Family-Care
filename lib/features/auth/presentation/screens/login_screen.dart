@@ -7,7 +7,9 @@ import 'package:familycare/screens/home_screen.dart';
 import 'package:familycare/services/auth_service.dart';
 import 'package:familycare/widgets/family_care_logo.dart';
 import 'package:familycare/features/auth/presentation/screens/forgot_password_screen.dart';
+import 'package:familycare/features/auth/presentation/screens/activate_account_screen.dart';
 import 'package:familycare/features/auth/presentation/widgets/password_validator_helper.dart';
+import 'package:familycare/models/family_member_model.dart';
 
 class LoginScreen extends StatefulWidget {
   final bool initialIsSignUp;
@@ -441,10 +443,10 @@ class _LoginScreenState extends State<LoginScreen> {
                     const SizedBox(height: 14),
                   ],
 
-                  // Email Address
-                  const Text(
-                    'Email Address',
-                    style: TextStyle(
+                  // Email or Mobile Number
+                  Text(
+                    _isSignUp ? 'Email Address' : 'Email or mobile number',
+                    style: const TextStyle(
                       color: Colors.white70,
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -454,22 +456,36 @@ class _LoginScreenState extends State<LoginScreen> {
                   TextFormField(
                     controller: _emailController,
                     enabled: !_isLoading,
-                    keyboardType: TextInputType.emailAddress,
+                    keyboardType: _isSignUp
+                        ? TextInputType.emailAddress
+                        : TextInputType.text,
                     textInputAction: TextInputAction.next,
                     style: const TextStyle(color: Colors.white),
                     decoration: _buildInputDecoration(
-                      'name@familycare.health',
+                      _isSignUp
+                          ? 'name@familycare.health'
+                          : 'name@email.com or +91 98765 43210',
                       Icons.mail_outline_rounded,
                     ),
                     validator: (val) {
                       if (val == null || val.trim().isEmpty) {
-                        return 'Email is required';
+                        return _isSignUp
+                            ? 'Email is required'
+                            : 'Email or mobile number is required';
                       }
+                      final trimmed = val.trim();
                       final emailRegex = RegExp(
                         r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$',
                       );
-                      if (!emailRegex.hasMatch(val.trim())) {
-                        return 'Please enter a valid email address';
+                      if (_isSignUp) {
+                        if (!emailRegex.hasMatch(trimmed)) {
+                          return 'Please enter a valid email address';
+                        }
+                        return null;
+                      }
+                      if (!emailRegex.hasMatch(trimmed) &&
+                          !FamilyMemberModel.isValidPhone(trimmed)) {
+                        return 'Enter a valid email or mobile number';
                       }
                       return null;
                     },
@@ -711,17 +727,42 @@ class _LoginScreenState extends State<LoginScreen> {
                                 color: Colors.white,
                               ),
                             )
-                          : Text(
-                              _isSignUp
-                                  ? 'Create Family Account'
-                                  : 'Sign In to Health Vault',
-                              style: const TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
+                              : Text(
+                                  _isSignUp
+                                      ? 'Create Family Account'
+                                      : 'Sign In to Health Vault',
+                                  style: const TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
                     ),
                   ),
+                  if (!_isSignUp) ...[
+                    const SizedBox(height: 10),
+                    Center(
+                      child: TextButton(
+                        onPressed: _isLoading
+                            ? null
+                            : () {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => const ActivateAccountScreen(),
+                                  ),
+                                );
+                              },
+                        child: const Text(
+                          'Invited by your family? Activate account',
+                          style: TextStyle(
+                            color: AppColors.secondaryTeal,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
 
                 ],
               ),

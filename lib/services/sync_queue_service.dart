@@ -46,6 +46,8 @@ class PendingSyncItem {
         return ApiEndpoints.familyMembers;
       case SyncTables.medicines:
         return ApiEndpoints.medicines;
+      case SyncTables.medicineDoseLogs:
+        return ApiEndpoints.medicineDoseLogs(recordId ?? '');
       case SyncTables.appointments:
         return ApiEndpoints.appointments;
       case SyncTables.healthRecords:
@@ -368,6 +370,24 @@ class SyncQueueService {
         );
         return _mapApiResponse(res);
       }
+    }
+
+    if (item.table == SyncTables.medicineDoseLogs) {
+      final medId = payload['medicineId']?.toString() ?? recId;
+      if (!IdUtils.isServerId(medId)) {
+        return _ReplayOutcome.retry('Waiting for medicine server ID');
+      }
+      final res = await ApiClient.requestDetailed(
+        ApiEndpoints.medicineDoseLogs(medId),
+        method: 'POST',
+        body: {
+          'scheduledAt': payload['scheduledAt'],
+          'action': payload['action'],
+          'snoozeCount': payload['snoozeCount'] ?? 0,
+        },
+        token: token,
+      );
+      return _mapApiResponse(res);
     }
 
     if (item.table == SyncTables.appointments && specialAction == 'cancel' && isServerId) {

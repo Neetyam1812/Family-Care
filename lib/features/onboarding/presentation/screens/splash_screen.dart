@@ -7,6 +7,7 @@ import 'package:familycare/screens/login_screen.dart';
 import 'package:familycare/screens/home_screen.dart';
 import 'package:familycare/screens/onboarding_screen.dart';
 import 'package:familycare/services/auth_service.dart';
+import 'package:familycare/features/notifications/data/services/notification_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class SplashScreen extends StatefulWidget {
@@ -126,6 +127,9 @@ class _SplashScreenState extends State<SplashScreen>
         },
       ),
     );
+    if (isAuthenticated) {
+      NotificationService.handlePendingLaunchPayload();
+    }
   }
 
   @override

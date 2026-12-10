@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:ui' show Rect;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 
 /// Represents parsed metadata from an image of a medicine container or prescription.
@@ -9,6 +10,7 @@ class MedicineScanResult {
   final String strength;
   final String? form;
   final String? expiry;
+  final String? instructions;
   final double confidence;
   final List<String> candidateNames;
 
@@ -18,6 +20,7 @@ class MedicineScanResult {
     this.strength = '',
     this.form,
     this.expiry,
+    this.instructions,
     this.confidence = 0.0,
     this.candidateNames = const [],
   });
@@ -31,6 +34,12 @@ class MedicineScanResult {
 
 /// Static service that performs OCR and text parsing on medicine packaging and prescriptions.
 class MedicineScanService {
+  static TextRecognizer? _recognizer;
+
+  static TextRecognizer _getRecognizer() {
+    return _recognizer ??= TextRecognizer(script: TextRecognitionScript.latin);
+  }
+
   /// Scans an image file of medicine packaging, bottle, or prescription slip using on-device ML Kit OCR.
   static Future<MedicineScanResult> scanImage(File image) async {
     return _performOnDeviceOcr(image);
@@ -38,8 +47,8 @@ class MedicineScanService {
 
   /// On-device OCR using Google ML Kit Text Recognition with Latin script.
   static Future<MedicineScanResult> _performOnDeviceOcr(File image) async {
-    final textRecognizer = TextRecognizer(script: TextRecognitionScript.latin);
     try {
+      final textRecognizer = _getRecognizer();
       final inputImage = InputImage.fromFile(image);
       final RecognizedText recognizedText = await textRecognizer.processImage(
         inputImage,
@@ -52,10 +61,12 @@ class MedicineScanService {
 
       return _parseRecognizedText(recognizedText);
     } catch (_) {
-      // Gracefully handle any OCR or file errors without crashing
+      // Reset recognizer in case native instance was invalidated
+      try {
+        await _recognizer?.close();
+      } catch (_) {}
+      _recognizer = null;
       return MedicineScanResult.empty();
-    } finally {
-      await textRecognizer.close();
     }
   }
 
@@ -66,32 +77,39 @@ class MedicineScanService {
     final rawText = recognizedText.text;
 
     // Collect all lines with bounding box info
-    final List<_LineCandidate> lineCandidates = [];
+    final List<OcrLineCandidate> lineCandidates = [];
 
     for (final block in recognizedText.blocks) {
       for (final line in block.lines) {
         final text = line.text.trim();
         if (text.isNotEmpty) {
           lineCandidates.add(
-            _LineCandidate(text: text, rect: line.boundingBox),
+            OcrLineCandidate(text: text, rect: line.boundingBox),
           );
         }
       }
     }
 
-    // 1. Extract Strength / Dosage
-    final strength = _extractStrength(rawText);
+    return parseLineCandidates(rawText, lineCandidates);
+  }
 
-    // 2. Extract Dosage Form
+  @visibleForTesting
+  static MedicineScanResult parseLineCandidates(
+    String rawText,
+    List<OcrLineCandidate> lineCandidates,
+  ) {
+    if (rawText.trim().isEmpty && lineCandidates.isEmpty) {
+      return MedicineScanResult.empty();
+    }
+
+    // 1. Extract Dosage Form & Expiry & Instructions
     final form = _extractForm(rawText);
-
-    // 3. Extract Expiry Date
     final expiry = _extractExpiry(rawText);
+    final instructions = _extractInstructions(rawText);
 
-    // 4. Extract Medicine Name Candidates
+    // 2. Extract Medicine Name Candidates first so we can prioritize strength near the main title
     final candidates = _extractNameCandidates(
       lineCandidates,
-      strength: strength,
       form: form,
     );
     final medicineName = candidates.isNotEmpty ? candidates.first : '';
@@ -99,7 +117,25 @@ class MedicineScanService {
         ? candidates.sublist(1).take(4).toList()
         : <String>[];
 
-    // 5. Calculate simple confidence heuristic (0.0 to 1.0)
+    // 3. Extract Strength / Dosage (prefer strength on/near the winning candidate line)
+    var strength = '';
+    if (medicineName.isNotEmpty) {
+      final lowerMed = medicineName.toLowerCase();
+      for (int i = 0; i < lineCandidates.length; i++) {
+        if (lineCandidates[i].text.toLowerCase().contains(lowerMed)) {
+          strength = _extractStrength(lineCandidates[i].text);
+          if (strength.isEmpty && i + 1 < lineCandidates.length) {
+            strength = _extractStrength(lineCandidates[i + 1].text);
+          }
+          if (strength.isNotEmpty) break;
+        }
+      }
+    }
+    if (strength.isEmpty) {
+      strength = _extractStrength(rawText);
+    }
+
+    // 4. Calculate simple confidence heuristic (0.0 to 1.0)
     double confidence = 0.0;
     if (medicineName.isNotEmpty) confidence += 0.45;
     if (strength.isNotEmpty) confidence += 0.25;
@@ -113,15 +149,16 @@ class MedicineScanService {
       strength: strength,
       form: form,
       expiry: expiry,
+      instructions: instructions,
       confidence: confidence,
       candidateNames: alternativeCandidates,
     );
   }
 
   /// Regex pattern matching common pharmaceutical strengths:
-  /// Examples: 500mg, 500 mg, 250mg/5ml, 20mcg, 1000 IU, 0.5g, 10ml, 5%
+  /// Examples: 500mg, 500 mg, 250mg/5ml, 500mg/125mg, 20mcg, 1000 IU, 0.5g, 10ml, 5%
   static final RegExp _strengthRegex = RegExp(
-    r'\b(\d+(?:\.\d+)?\s*(?:mg(?:\s*\/\s*\d*(?:\.\d+)?\s*m[lL])?|mcg|µg|g|m[lL]|IU|%))\b',
+    r'(\d+(?:\.\d+)?\s*(?:mg(?:\s*\/\s*\d*(?:\.\d+)?\s*(?:mg|m[lL]))?|mcg|µg|g|m[lL]|IU|%))\b',
     caseSensitive: false,
   );
 
@@ -154,6 +191,8 @@ class MedicineScanService {
     'inhaler': 'Inhaler',
     'gel': 'Gel',
     'lotion': 'Lotion',
+    'powder': 'Powder',
+    'sachet': 'Sachet',
   };
 
   static String? _extractForm(String text) {
@@ -168,6 +207,34 @@ class MedicineScanService {
       }
     }
     return null;
+  }
+
+  static String? _extractInstructions(String text) {
+    final lower = text.toLowerCase();
+    final parts = <String>[];
+
+    if (RegExp(r'\b(before\s+(?:food|meal|meals|breakfast|lunch|dinner)|empty\s+stomach)\b')
+        .hasMatch(lower)) {
+      parts.add('Before food');
+    } else if (RegExp(r'\b(after\s+(?:food|meal|meals|breakfast|lunch|dinner)|with\s+(?:food|meal|water))\b')
+        .hasMatch(lower)) {
+      parts.add('After food');
+    }
+
+    if (RegExp(r'\b(at\s+bedtime|bedtime|at\s+night)\b').hasMatch(lower)) {
+      parts.add('At bedtime');
+    } else if (RegExp(r'\b(twice\s+daily|twice\s+a\s+day|bid|1-0-1)\b')
+        .hasMatch(lower)) {
+      parts.add('Twice daily');
+    } else if (RegExp(r'\b(thrice\s+daily|three\s+times\s+a\s+day|tid|tds|1-1-1)\b')
+        .hasMatch(lower)) {
+      parts.add('Three times daily');
+    } else if (RegExp(r'\b(once\s+daily|once\s+a\s+day)\b').hasMatch(lower)) {
+      parts.add('Once daily');
+    }
+
+    if (parts.isEmpty) return null;
+    return parts.join(' • ');
   }
 
   /// Expiration date patterns (EXP, EXPIRY, USE BEFORE, etc.)
@@ -283,10 +350,16 @@ class MedicineScanService {
     'temperature',
   };
 
+  /// Whole-word noise tokens commonly found on medicine packaging that indicate
+  /// manufacturer, legal, storage, or pricing lines rather than the medicine name.
+  static final RegExp _noiseLineRegex = RegExp(
+    r'\b(?:pvt|ltd|inc|pharma|pharmaceuticals|laboratories|labs|manufactured|marketed|mfd|mkt|batch|b\.no|lot|mrp|m\.r\.p|inr|rs|taxes|incl|excipients|colour|color|titanium|dioxide|store|moisture|children|physician|schedule|caution|warning|contains|composition|equivalent|regd|lic|mfg|exp|expiry|best\s+before|use\s+before|www|http|helpline|blister|strip|keep\s+out|protect\s+from|temperature|dosage|directed|doctor|rx\s+only|each\s+film|each\s+uncoated|each\s+hard|for\s+oral|shake\s+well)\b',
+    caseSensitive: false,
+  );
+
   /// Extracts candidate names and ranks them based on text height and visual prominence.
   static List<String> _extractNameCandidates(
-    List<_LineCandidate> lines, {
-    required String strength,
+    List<OcrLineCandidate> lines, {
     required String? form,
   }) {
     final List<MapEntry<String, double>> scoredCandidates = [];
@@ -301,11 +374,11 @@ class MedicineScanService {
           .replaceAll(RegExp(r'^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$'), '')
           .trim();
 
-      if (candidate.length < 3 || candidate.length > 50) continue;
+      if (candidate.length < 3 || candidate.length > 55) continue;
 
       final lower = candidate.toLowerCase();
 
-      // Check against blacklist
+      // Check prefix blacklist
       bool isBlacklisted = false;
       for (final black in _blacklistWords) {
         if (lower == black ||
@@ -318,13 +391,19 @@ class MedicineScanService {
       }
       if (isBlacklisted) continue;
 
+      // Filter out manufacturer/legal/pricing lines anywhere in the string
+      if (_noiseLineRegex.hasMatch(lower)) continue;
+
+      final hasStrengthOnLine = _strengthRegex.hasMatch(candidate);
+      final hasFormOnLine = _extractForm(candidate) != null;
+
       // Clean out strength / form suffix from line to get the root brand/medicine name
       // e.g. "Amoxicillin 500mg Tablets" -> "Amoxicillin"
       var cleanedName = candidate;
       cleanedName = cleanedName.replaceAll(_strengthRegex, '');
       cleanedName = cleanedName.replaceAll(
         RegExp(
-          r'\b(tablets?|capsules?|syrup|oral suspension|injection|drops?|cream|ointment|ip|bp|usp)\b',
+          r'\b(tablets?|capsules?|tabs?|caps?|syrup|oral\s+suspension|suspension|injection|inj|drops?|cream|ointment|gel|lotion|ip|bp|usp)\b',
           caseSensitive: false,
         ),
         '',
@@ -342,14 +421,13 @@ class MedicineScanService {
       seen.add(normalizedKey);
 
       // Scoring heuristic:
-      // - Larger bounding box height gets higher score (more prominent packaging title)
-      // - Earlier position in OCR stream gets modest bonus
-      // - Purely alphabetic gets bonus
-      double score = line.rect.height;
-      if (score <= 0) score = 16.0;
-
-      // Position penalty (first lines are often headers/brand names)
-      score += (lines.length - i) * 1.5;
+      // - Bounding box height is the primary signal (prominent packaging title)
+      // - Lines paired with strength/form get a strong relevance boost
+      // - Small tie-breaker for earlier position
+      double score = line.rect.height > 0 ? line.rect.height * 3.0 : 48.0;
+      if (hasStrengthOnLine) score *= 1.25;
+      if (hasFormOnLine) score *= 1.15;
+      score += (lines.length - i) * 0.25;
 
       // Alphabetic bonus
       final alphaCount = cleanedName.runes
@@ -380,9 +458,9 @@ class MedicineScanService {
   }
 }
 
-class _LineCandidate {
+class OcrLineCandidate {
   final String text;
   final Rect rect;
 
-  _LineCandidate({required this.text, required this.rect});
+  const OcrLineCandidate({required this.text, required this.rect});
 }

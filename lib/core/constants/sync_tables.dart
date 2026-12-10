@@ -4,6 +4,7 @@ class SyncTables {
 
   static const String familyMembers = 'family_members';
   static const String medicines = 'medicines';
+  static const String medicineDoseLogs = 'medicine_dose_logs';
   static const String appointments = 'appointments';
   static const String healthRecords = 'health_records';
   static const String vitals = 'vitals';

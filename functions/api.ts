@@ -33,7 +33,122 @@ type AuthContext = {
   householdId: number;
   householdName: string;
   householdRole: string;
+  linkedMemberId: number | null;
 };
+
+let memberAccessSchemaReady = false;
+async function ensureMemberAccessSchema() {
+  if (memberAccessSchemaReady) return;
+  await pool.query(`
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(20);
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_users_phone ON users(phone) WHERE phone IS NOT NULL;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(10) NOT NULL DEFAULT 'ACTIVE';
+
+    ALTER TABLE family_members ADD COLUMN IF NOT EXISTS email VARCHAR(255);
+    ALTER TABLE family_members ADD COLUMN IF NOT EXISTS phone VARCHAR(20);
+    ALTER TABLE family_members ADD COLUMN IF NOT EXISTS linked_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL;
+    ALTER TABLE family_members ADD COLUMN IF NOT EXISTS access_status VARCHAR(10) NOT NULL DEFAULT 'NONE';
+
+    CREATE TABLE IF NOT EXISTS household_invites (
+      id BIGSERIAL PRIMARY KEY,
+      household_id BIGINT NOT NULL,
+      family_member_id BIGINT NOT NULL REFERENCES family_members(id) ON DELETE CASCADE,
+      invited_by BIGINT NOT NULL REFERENCES users(id),
+      email VARCHAR(255),
+      phone VARCHAR(20),
+      code_hash VARCHAR(255) NOT NULL,
+      attempts INT NOT NULL DEFAULT 0,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS user_devices (
+      id BIGSERIAL PRIMARY KEY,
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      fcm_token TEXT NOT NULL UNIQUE,
+      platform VARCHAR(10),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+  `);
+  memberAccessSchemaReady = true;
+}
+
+function normalizePhoneE164(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const digits = trimmed.replace(/\D/g, "");
+  if (digits.length < 7 || digits.length > 15) return null;
+  return `+${digits}`;
+}
+
+function isAdminRole(role?: string | null): boolean {
+  const r = normalizeRole(role);
+  return r === "FAMILY_ADMIN" || r === "CAREGIVER";
+}
+
+async function sendInviteEmail(toEmail: string, memberName: string, code: string) {
+  const smtpUser = (process.env.SMTP_USER || "").trim();
+  const smtpPass = (process.env.SMTP_PASS || "").trim();
+  if (!smtpUser || !smtpPass || !toEmail) return false;
+  try {
+    const transporter = nodemailer.createTransport({
+      host: process.env.SMTP_HOST || "smtp.gmail.com",
+      port: Number(process.env.SMTP_PORT || 587),
+      secure: false,
+      auth: { user: smtpUser, pass: smtpPass },
+    });
+    await transporter.sendMail({
+      from: `"FamilyCare" <${smtpUser}>`,
+      to: toEmail,
+      subject: "Your FamilyCare Invite Code",
+      text: `Hi ${memberName || "there"},\n\nYou have been invited to FamilyCare.\nYour 6-digit activation code is: ${code}\n\nThis code expires in 72 hours.`,
+    });
+    return true;
+  } catch (e) {
+    console.warn("Invite email send skipped/failed:", e);
+    return false;
+  }
+}
+
+async function sendFcmDataToUsers(userIds: number[], data: Record<string, string>) {
+  const fcmKey = (process.env.FCM_SERVER_KEY || "").trim();
+  if (!fcmKey || userIds.length === 0) return;
+  try {
+    const uniqueIds = Array.from(new Set(userIds.filter((n) => Number.isFinite(n) && n > 0)));
+    if (uniqueIds.length === 0) return;
+    const tokRes = await pool.query(
+      "SELECT fcm_token FROM user_devices WHERE user_id = ANY($1::bigint[])",
+      [uniqueIds]
+    );
+    const tokens = tokRes.rows.map((r) => String(r.fcm_token)).filter(Boolean);
+    if (tokens.length === 0) return;
+    await fetch("https://fcm.googleapis.com/fcm/send", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `key=${fcmKey}`,
+      },
+      body: JSON.stringify({
+        registration_ids: tokens,
+        priority: "high",
+        data,
+      }),
+    });
+  } catch (e) {
+    console.warn("FCM dispatch skipped/failed:", e);
+  }
+}
+
+async function getHouseholdAdminUserIds(householdId: number): Promise<number[]> {
+  const res = await pool.query(
+    `SELECT user_id FROM household_members
+     WHERE household_id = $1 AND status = 'ACTIVE' AND UPPER(role) IN ('FAMILY_ADMIN', 'ADMIN')`,
+    [householdId]
+  );
+  return res.rows.map((r) => Number(r.user_id));
+}
 
 function normalizeRole(role?: string | null): string {
   if (!role) return "FAMILY_ADMIN";
@@ -145,12 +260,20 @@ async function resolveAuth(authHeader?: string): Promise<AuthContext | null> {
       );
     }
 
+    await ensureMemberAccessSchema();
+    const fmLinkRes = await pool.query(
+      "SELECT id FROM family_members WHERE linked_user_id = $1 AND household_id = $2 ORDER BY id ASC LIMIT 1",
+      [userId, householdId]
+    );
+    const linkedMemberId = fmLinkRes.rows[0]?.id ? Number(fmLinkRes.rows[0].id) : null;
+
     return {
       userId,
       email: u.email,
       householdId,
       householdName,
       householdRole,
+      linkedMemberId,
     };
   } catch {
     return null;
@@ -175,21 +298,35 @@ app.get("/api/health", async (c) => {
 // ============================================================================
 
 app.post("/api/auth/login", async (c) => {
+  await ensureMemberAccessSchema();
   const body = await c.req.json().catch(() => ({}));
-  const email = String(body?.email || "").trim().toLowerCase();
+  const rawIdentifier = String(body?.identifier || body?.email || "").trim();
   const password = String(body?.password || "");
 
-  if (!email || !password) {
-    return c.json({ error: "Email and password are required." }, 400);
+  if (!rawIdentifier || !password) {
+    return c.json({ error: "Email or mobile number and password are required." }, 400);
   }
 
-  const res = await pool.query(
-    "SELECT id, email, full_name, password, role, status, enabled, platform_role FROM users WHERE LOWER(email) = $1 LIMIT 1",
-    [email]
-  );
+  let res;
+  if (rawIdentifier.includes("@")) {
+    res = await pool.query(
+      "SELECT id, email, full_name, password, role, status, enabled, platform_role FROM users WHERE LOWER(email) = $1 LIMIT 1",
+      [rawIdentifier.toLowerCase()]
+    );
+  } else {
+    const normalizedPhone = normalizePhoneE164(rawIdentifier);
+    res = await pool.query(
+      `SELECT id, email, full_name, password, role, status, enabled, platform_role
+       FROM users
+       WHERE ($1::text IS NOT NULL AND (phone = $1 OR phone_number = $1))
+          OR LOWER(email) = $2
+       LIMIT 1`,
+      [normalizedPhone, rawIdentifier.toLowerCase()]
+    );
+  }
 
   if (res.rows.length === 0) {
-    return c.json({ error: "Invalid email address or password." }, 401);
+    return c.json({ error: "Invalid credentials." }, 401);
   }
 
   const user = res.rows[0];
@@ -205,6 +342,15 @@ app.post("/api/auth/login", async (c) => {
       403
     );
   }
+  if (user.status === "INVITED") {
+    return c.json(
+      {
+        error: "ACCOUNT_NOT_ACTIVATED",
+        message: "Your account is not activated yet. Please activate using your invite code.",
+      },
+      403
+    );
+  }
   if (user.status !== "ACTIVE") {
     return c.json(
       { error: "Account is suspended. Please contact support." },
@@ -214,10 +360,167 @@ app.post("/api/auth/login", async (c) => {
 
   const valid = await bcrypt.compare(password, user.password);
   if (!valid) {
-    return c.json({ error: "Invalid email address or password." }, 401);
+    return c.json({ error: "Invalid email/mobile or password." }, 401);
   }
 
   const session = await issueSession(user);
+  return c.json(session, 200);
+});
+
+async function findActiveInviteByIdentifier(rawIdentifier: string) {
+  const trimmed = rawIdentifier.trim();
+  if (!trimmed) return null;
+  const isEmail = trimmed.includes("@");
+  const normalizedPhone = isEmail ? null : normalizePhoneE164(trimmed);
+  const res = await pool.query(
+    `SELECT hi.*, fm.full_name AS member_name, fm.access_status, fm.linked_user_id, u.status AS user_status
+     FROM household_invites hi
+     JOIN family_members fm ON fm.id = hi.family_member_id
+     LEFT JOIN users u ON u.id = fm.linked_user_id
+     WHERE (
+       ($1::boolean = true AND LOWER(COALESCE(hi.email, fm.email, '')) = $2)
+       OR ($1::boolean = false AND $3::text IS NOT NULL AND (hi.phone = $3 OR fm.phone = $3))
+     )
+     ORDER BY hi.id DESC
+     LIMIT 1`,
+    [isEmail, trimmed.toLowerCase(), normalizedPhone]
+  );
+  return res.rows[0] || null;
+}
+
+app.post("/api/auth/invite/start", async (c) => {
+  await ensureMemberAccessSchema();
+  const body = await c.req.json().catch(() => ({}));
+  const identifier = String(body?.identifier || "").trim();
+  if (!identifier) {
+    return c.json({ error: "Email or mobile number is required." }, 400);
+  }
+
+  const inv = await findActiveInviteByIdentifier(identifier);
+  if (!inv) {
+    return c.json({ error: "INVITE_NOT_FOUND", message: "No invitation found for this email or mobile number." }, 404);
+  }
+  if (inv.access_status === "ACTIVE" || inv.user_status === "ACTIVE") {
+    return c.json({ error: "ALREADY_ACTIVATED", message: "Account is already activated. Please sign in." }, 409);
+  }
+  if (inv.used_at != null || new Date(inv.expires_at).getTime() < Date.now()) {
+    return c.json({ error: "INVITE_EXPIRED", message: "Invite has expired. Ask your family admin to resend the invite." }, 410);
+  }
+
+  // If identifier is email, send a fresh 6-digit OTP to email; if phone (no SMS provider configured), keep existing admin code
+  if (identifier.includes("@") && inv.email) {
+    const code = String(crypto.randomInt(100000, 1000000));
+    const codeHash = await bcrypt.hash(code, 10);
+    await pool.query(
+      "UPDATE household_invites SET code_hash = $1, attempts = 0, expires_at = NOW() + INTERVAL '72 hours' WHERE id = $2",
+      [codeHash, inv.id]
+    );
+    await sendInviteEmail(inv.email, inv.member_name, code);
+    return c.json({
+      sent: true,
+      channel: "EMAIL",
+      message: "A 6-digit activation code has been sent to your email.",
+    });
+  }
+
+  return c.json({
+    sent: true,
+    channel: "INVITE_CODE",
+    message: "Enter the 6-digit invite code shared by your family admin.",
+  });
+});
+
+app.post("/api/auth/invite/verify", async (c) => {
+  await ensureMemberAccessSchema();
+  const body = await c.req.json().catch(() => ({}));
+  const identifier = String(body?.identifier || "").trim();
+  const code = String(body?.code || "").trim();
+  if (!identifier || !code) {
+    return c.json({ error: "Identifier and 6-digit code are required." }, 400);
+  }
+
+  const inv = await findActiveInviteByIdentifier(identifier);
+  if (!inv) {
+    return c.json({ error: "INVITE_NOT_FOUND", message: "No invitation found." }, 404);
+  }
+  if (inv.access_status === "ACTIVE" || inv.user_status === "ACTIVE") {
+    return c.json({ error: "ALREADY_ACTIVATED", message: "Account is already activated. Please sign in." }, 409);
+  }
+  if (inv.used_at != null || new Date(inv.expires_at).getTime() < Date.now()) {
+    return c.json({ error: "INVITE_EXPIRED", message: "Invite has expired. Ask your family admin to resend." }, 410);
+  }
+  if (Number(inv.attempts || 0) >= 5) {
+    return c.json({ error: "TOO_MANY_ATTEMPTS", message: "Maximum verification attempts reached. Ask admin to resend invite." }, 429);
+  }
+
+  const ok = await bcrypt.compare(code, inv.code_hash);
+  if (!ok) {
+    await pool.query("UPDATE household_invites SET attempts = attempts + 1 WHERE id = $1", [inv.id]);
+    return c.json({ error: "INVALID_CODE", message: "Invalid 6-digit invite code." }, 400);
+  }
+
+  return c.json({ verified: true, memberName: inv.member_name });
+});
+
+app.post("/api/auth/invite/complete", async (c) => {
+  await ensureMemberAccessSchema();
+  const body = await c.req.json().catch(() => ({}));
+  const identifier = String(body?.identifier || "").trim();
+  const code = String(body?.code || "").trim();
+  const password = String(body?.password || "");
+  if (!identifier || !code || password.length < 8) {
+    return c.json({ error: "Identifier, code, and password (min 8 chars) are required." }, 400);
+  }
+
+  const inv = await findActiveInviteByIdentifier(identifier);
+  if (!inv) {
+    return c.json({ error: "INVITE_NOT_FOUND", message: "No invitation found." }, 404);
+  }
+  if (inv.access_status === "ACTIVE" || inv.user_status === "ACTIVE") {
+    return c.json({ error: "ALREADY_ACTIVATED", message: "Account is already activated. Please sign in." }, 409);
+  }
+  if (inv.used_at != null || new Date(inv.expires_at).getTime() < Date.now()) {
+    return c.json({ error: "INVITE_EXPIRED", message: "Invite has expired." }, 410);
+  }
+  if (Number(inv.attempts || 0) >= 5) {
+    return c.json({ error: "TOO_MANY_ATTEMPTS", message: "Maximum attempts reached." }, 429);
+  }
+
+  const ok = await bcrypt.compare(code, inv.code_hash);
+  if (!ok) {
+    await pool.query("UPDATE household_invites SET attempts = attempts + 1 WHERE id = $1", [inv.id]);
+    return c.json({ error: "INVALID_CODE", message: "Invalid 6-digit invite code." }, 400);
+  }
+
+  const passwordHash = await bcrypt.hash(password, 10);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      "UPDATE users SET password = $1, status = 'ACTIVE', enabled = true WHERE id = $2",
+      [passwordHash, inv.linked_user_id]
+    );
+    await client.query(
+      "UPDATE family_members SET access_status = 'ACTIVE', updated_at = NOW() WHERE id = $1",
+      [inv.family_member_id]
+    );
+    await client.query(
+      "UPDATE household_invites SET used_at = NOW() WHERE id = $1",
+      [inv.id]
+    );
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  const uRes = await pool.query(
+    "SELECT id, email, full_name, role FROM users WHERE id = $1",
+    [inv.linked_user_id]
+  );
+  const session = await issueSession(uRes.rows[0]);
   return c.json(session, 200);
 });
 
@@ -590,8 +893,38 @@ app.get("/api/v1/me", async (c) => {
     householdId: String(auth.householdId),
     householdName: auth.householdName,
     householdRole: auth.householdRole,
+    familyMemberId: auth.linkedMemberId ? String(auth.linkedMemberId) : null,
     createdAt: u.created_at ? new Date(u.created_at).toISOString() : null,
   });
+});
+
+app.post("/api/v1/devices", async (c) => {
+  const auth = c.get("auth" as never) as AuthContext;
+  await ensureMemberAccessSchema();
+  const b = await c.req.json().catch(() => ({}));
+  const fcmToken = String(b?.token || "").trim();
+  const platform = String(b?.platform || "").trim().toLowerCase().substring(0, 10);
+  if (!fcmToken) return c.json({ error: "FCM token is required." }, 400);
+
+  await pool.query(
+    `INSERT INTO user_devices (user_id, fcm_token, platform, updated_at)
+     VALUES ($1, $2, $3, NOW())
+     ON CONFLICT (fcm_token)
+     DO UPDATE SET user_id = EXCLUDED.user_id, platform = EXCLUDED.platform, updated_at = NOW()`,
+    [auth.userId, fcmToken, platform || null]
+  );
+  return c.json({ registered: true }, 200);
+});
+
+app.delete("/api/v1/devices/:token", async (c) => {
+  const auth = c.get("auth" as never) as AuthContext;
+  await ensureMemberAccessSchema();
+  const fcmToken = decodeURIComponent(c.req.param("token") || "");
+  await pool.query("DELETE FROM user_devices WHERE user_id = $1 AND fcm_token = $2", [
+    auth.userId,
+    fcmToken,
+  ]);
+  return c.json({ deleted: true }, 200);
 });
 
 app.put("/api/v1/me", async (c) => {
@@ -630,8 +963,38 @@ app.put("/api/v1/me", async (c) => {
     householdId: String(auth.householdId),
     householdName: auth.householdName,
     householdRole: auth.householdRole,
+    familyMemberId: auth.linkedMemberId ? String(auth.linkedMemberId) : null,
     createdAt: u.created_at ? new Date(u.created_at).toISOString() : null,
   });
+});
+
+app.post("/api/v1/devices", async (c) => {
+  const auth = c.get("auth" as never) as AuthContext;
+  await ensureMemberAccessSchema();
+  const b = await c.req.json().catch(() => ({}));
+  const fcmToken = String(b?.token || "").trim();
+  const platform = String(b?.platform || "").trim().toLowerCase().substring(0, 10);
+  if (!fcmToken) return c.json({ error: "FCM token is required." }, 400);
+
+  await pool.query(
+    `INSERT INTO user_devices (user_id, fcm_token, platform, updated_at)
+     VALUES ($1, $2, $3, NOW())
+     ON CONFLICT (fcm_token)
+     DO UPDATE SET user_id = EXCLUDED.user_id, platform = EXCLUDED.platform, updated_at = NOW()`,
+    [auth.userId, fcmToken, platform || null]
+  );
+  return c.json({ registered: true }, 200);
+});
+
+app.delete("/api/v1/devices/:token", async (c) => {
+  const auth = c.get("auth" as never) as AuthContext;
+  await ensureMemberAccessSchema();
+  const fcmToken = decodeURIComponent(c.req.param("token") || "");
+  await pool.query("DELETE FROM user_devices WHERE user_id = $1 AND fcm_token = $2", [
+    auth.userId,
+    fcmToken,
+  ]);
+  return c.json({ deleted: true }, 200);
 });
 
 app.post("/api/v1/me/password", async (c) => {
@@ -685,7 +1048,7 @@ app.get("/api/v1/dashboard", async (c) => {
 });
 
 // Family Members
-function toFamilyMemberDto(r: any) {
+function toFamilyMemberDto(r: any, inviteCode?: string) {
   return {
     id: String(r.id),
     name: r.full_name,
@@ -701,27 +1064,105 @@ function toFamilyMemberDto(r: any) {
     iconKey: r.icon_key || "person",
     emergencyPhone: r.emergency_phone || "",
     hasTrackerBand: Boolean(r.has_tracker_band),
+    email: r.email || null,
+    phone: r.phone || null,
+    linkedUserId: r.linked_user_id ? String(r.linked_user_id) : null,
+    accessStatus: (r.access_status || "NONE").toUpperCase(),
+    ...(inviteCode ? { inviteCode } : {}),
   };
+}
+
+async function provisionMemberInvite(
+  auth: AuthContext,
+  memberRow: any,
+  rawEmail?: string | null,
+  rawPhone?: string | null
+): Promise<{ member: any; inviteCode: string }> {
+  const email = rawEmail ? rawEmail.trim().toLowerCase() : null;
+  const phone = normalizePhoneE164(rawPhone);
+  let linkedUserId = memberRow.linked_user_id ? Number(memberRow.linked_user_id) : null;
+
+  if (!linkedUserId) {
+    const placeholderEmail = email || `member_${memberRow.id}_${Date.now()}@invite.familycare.local`;
+    const unusableHash = await bcrypt.hash(crypto.randomBytes(24).toString("hex"), 10);
+    const uIns = await pool.query(
+      `INSERT INTO users (full_name, email, phone, password, role, status, enabled, created_at)
+       VALUES ($1, $2, $3, $4, 'FAMILY_MEMBER', 'INVITED', true, NOW())
+       RETURNING id`,
+      [memberRow.full_name || "Family Member", placeholderEmail, phone, unusableHash]
+    );
+    linkedUserId = Number(uIns.rows[0].id);
+    await pool.query(
+      `INSERT INTO household_members (household_id, user_id, role, status, joined_at)
+       VALUES ($1, $2, 'FAMILY_MEMBER', 'ACTIVE', NOW())`,
+      [auth.householdId, linkedUserId]
+    );
+  } else {
+    await pool.query(
+      `UPDATE users
+       SET email = COALESCE($1, email),
+           phone = COALESCE($2, phone)
+       WHERE id = $3`,
+      [email, phone, linkedUserId]
+    );
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  const codeHash = await bcrypt.hash(code, 10);
+  await pool.query(
+    `INSERT INTO household_invites (
+      household_id, family_member_id, invited_by, email, phone, code_hash, attempts, expires_at, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, 0, NOW() + INTERVAL '72 hours', NOW())`,
+    [auth.householdId, memberRow.id, auth.userId, email, phone, codeHash]
+  );
+
+  const nextStatus = memberRow.access_status === "ACTIVE" ? "ACTIVE" : "INVITED";
+  const upd = await pool.query(
+    `UPDATE family_members
+     SET email = COALESCE($1, email),
+         phone = COALESCE($2, phone),
+         linked_user_id = $3,
+         access_status = $4,
+         updated_at = NOW()
+     WHERE id = $5
+     RETURNING *`,
+    [email, phone, linkedUserId, nextStatus, memberRow.id]
+  );
+
+  if (email) {
+    await sendInviteEmail(email, memberRow.full_name || "Family Member", code);
+  }
+
+  return { member: upd.rows[0], inviteCode: code };
 }
 
 app.get("/api/v1/family-members", async (c) => {
   const auth = c.get("auth" as never) as AuthContext;
+  await ensureMemberAccessSchema();
   const res = await pool.query(
     "SELECT * FROM family_members WHERE household_id = $1 ORDER BY id ASC",
     [auth.householdId]
   );
-  return c.json({ items: res.rows.map(toFamilyMemberDto) });
+  return c.json({ items: res.rows.map((r) => toFamilyMemberDto(r)) });
 });
 
 app.post("/api/v1/family-members", async (c) => {
   const auth = c.get("auth" as never) as AuthContext;
+  if (!isAdminRole(auth.householdRole)) {
+    return c.json({ error: "Only family admins can add members." }, 403);
+  }
+  await ensureMemberAccessSchema();
   const b = await c.req.json().catch(() => ({}));
+  const email = b.email ? String(b.email).trim().toLowerCase() : null;
+  const phone = normalizePhoneE164(b.phone || b.emergencyPhone);
+  const giveAccess = Boolean(b.giveAccess);
+
   const res = await pool.query(
     `INSERT INTO family_members (
       full_name, relationship, age, blood_type, chronic_conditions, allergies,
       caregiver, status, metric, emergency_phone, has_tracker_band, icon_key,
-      color_value, user_id, household_id, created_at, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NOW(),NOW())
+      color_value, email, phone, access_status, user_id, household_id, created_at, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NOW(),NOW())
     RETURNING *`,
     [
       b.name || b.fullName || "Family Member",
@@ -733,21 +1174,38 @@ app.post("/api/v1/family-members", async (c) => {
       b.caregiver || "",
       b.status || "Good",
       b.metric || "Stable",
-      b.emergencyPhone || "",
+      b.emergencyPhone || phone || "",
       Boolean(b.hasTrackerBand),
       b.iconKey || "person",
       b.colorValue || 0xFF3B82F6,
+      email,
+      phone,
+      giveAccess ? "INVITED" : "NONE",
       auth.userId,
       auth.householdId,
     ]
   );
-  return c.json(toFamilyMemberDto(res.rows[0]), 201);
+
+  let row = res.rows[0];
+  let inviteCode: string | undefined;
+  if (giveAccess && (email || phone)) {
+    const provisioned = await provisionMemberInvite(auth, row, email, phone);
+    row = provisioned.member;
+    inviteCode = provisioned.inviteCode;
+  }
+  return c.json(toFamilyMemberDto(row, inviteCode), 201);
 });
 
 app.put("/api/v1/family-members/:id", async (c) => {
   const auth = c.get("auth" as never) as AuthContext;
+  if (!isAdminRole(auth.householdRole)) {
+    return c.json({ error: "Only family admins can edit members." }, 403);
+  }
+  await ensureMemberAccessSchema();
   const id = Number(c.req.param("id"));
   const b = await c.req.json().catch(() => ({}));
+  const email = b.email ? String(b.email).trim().toLowerCase() : null;
+  const phone = normalizePhoneE164(b.phone);
   const res = await pool.query(
     `UPDATE family_members
      SET full_name = COALESCE(NULLIF($1, ''), full_name),
@@ -760,8 +1218,10 @@ app.put("/api/v1/family-members/:id", async (c) => {
          status = COALESCE(NULLIF($8, ''), status),
          metric = COALESCE(NULLIF($9, ''), metric),
          emergency_phone = COALESCE($10, emergency_phone),
+         email = COALESCE($11, email),
+         phone = COALESCE($12, phone),
          updated_at = NOW()
-     WHERE id = $11 AND household_id = $12
+     WHERE id = $13 AND household_id = $14
      RETURNING *`,
     [
       String(b.name || b.fullName || "").trim(),
@@ -774,16 +1234,72 @@ app.put("/api/v1/family-members/:id", async (c) => {
       String(b.status || "").trim(),
       String(b.metric || "").trim(),
       b.emergencyPhone ?? null,
+      email,
+      phone,
       id,
       auth.householdId,
     ]
   );
   if (res.rows.length === 0) return c.json({ error: "Family member not found." }, 404);
-  return c.json(toFamilyMemberDto(res.rows[0]));
+  let row = res.rows[0];
+  let inviteCode: string | undefined;
+  if (b.giveAccess === true && (email || phone || row.email || row.phone)) {
+    const provisioned = await provisionMemberInvite(auth, row, email || row.email, phone || row.phone);
+    row = provisioned.member;
+    inviteCode = provisioned.inviteCode;
+  }
+  return c.json(toFamilyMemberDto(row, inviteCode));
+});
+
+app.post("/api/v1/family-members/:id/invite/resend", async (c) => {
+  const auth = c.get("auth" as never) as AuthContext;
+  if (!isAdminRole(auth.householdRole)) {
+    return c.json({ error: "Only family admins can resend invites." }, 403);
+  }
+  await ensureMemberAccessSchema();
+  const id = Number(c.req.param("id"));
+  const res = await pool.query(
+    "SELECT * FROM family_members WHERE id = $1 AND household_id = $2",
+    [id, auth.householdId]
+  );
+  if (res.rows.length === 0) return c.json({ error: "Family member not found." }, 404);
+  const row = res.rows[0];
+  if (!row.email && !row.phone) {
+    return c.json({ error: "Member has no email or mobile number." }, 400);
+  }
+  const provisioned = await provisionMemberInvite(auth, row, row.email, row.phone);
+  return c.json(toFamilyMemberDto(provisioned.member, provisioned.inviteCode));
+});
+
+app.delete("/api/v1/family-members/:id/access", async (c) => {
+  const auth = c.get("auth" as never) as AuthContext;
+  if (!isAdminRole(auth.householdRole)) {
+    return c.json({ error: "Only family admins can remove app access." }, 403);
+  }
+  await ensureMemberAccessSchema();
+  const id = Number(c.req.param("id"));
+  const res = await pool.query(
+    "SELECT linked_user_id FROM family_members WHERE id = $1 AND household_id = $2",
+    [id, auth.householdId]
+  );
+  if (res.rows.length === 0) return c.json({ error: "Family member not found." }, 404);
+  const linkedUserId = res.rows[0].linked_user_id;
+  if (linkedUserId) {
+    await pool.query("UPDATE users SET enabled = false, status = 'DISABLED' WHERE id = $1", [linkedUserId]);
+    await pool.query("DELETE FROM user_devices WHERE user_id = $1", [linkedUserId]);
+  }
+  const upd = await pool.query(
+    "UPDATE family_members SET access_status = 'NONE', linked_user_id = NULL, updated_at = NOW() WHERE id = $1 RETURNING *",
+    [id]
+  );
+  return c.json(toFamilyMemberDto(upd.rows[0]));
 });
 
 app.delete("/api/v1/family-members/:id", async (c) => {
   const auth = c.get("auth" as never) as AuthContext;
+  if (!isAdminRole(auth.householdRole)) {
+    return c.json({ error: "Only family admins can remove members." }, 403);
+  }
   await pool.query("DELETE FROM family_members WHERE id = $1 AND household_id = $2", [
     Number(c.req.param("id")),
     auth.householdId,
@@ -792,6 +1308,67 @@ app.delete("/api/v1/family-members/:id", async (c) => {
 });
 
 // Medicines
+let medicineScheduleReady = false;
+async function ensureMedicineScheduleSchema() {
+  if (medicineScheduleReady) return;
+  await pool.query(`
+    ALTER TABLE medicines ADD COLUMN IF NOT EXISTS frequency_type VARCHAR(10) NOT NULL DEFAULT 'DAILY';
+    ALTER TABLE medicines ADD COLUMN IF NOT EXISTS start_date DATE;
+    ALTER TABLE medicines ADD COLUMN IF NOT EXISTS end_date DATE;
+    ALTER TABLE medicines ADD COLUMN IF NOT EXISTS duration_days INT;
+    ALTER TABLE medicines ADD COLUMN IF NOT EXISTS week_days VARCHAR(20);
+    ALTER TABLE medicines ADD COLUMN IF NOT EXISTS month_day INT;
+    ALTER TABLE medicines ADD COLUMN IF NOT EXISTS custom_interval_days INT;
+    ALTER TABLE medicines ADD COLUMN IF NOT EXISTS custom_dates TEXT;
+    CREATE TABLE IF NOT EXISTS medicine_dose_logs (
+      id BIGSERIAL PRIMARY KEY,
+      medicine_id BIGINT NOT NULL REFERENCES medicines(id) ON DELETE CASCADE,
+      user_id BIGINT NOT NULL,
+      family_member_id BIGINT,
+      scheduled_at TIMESTAMPTZ NOT NULL,
+      action VARCHAR(12) NOT NULL CHECK (action IN ('COMPLETED','SNOOZED','MISSED')),
+      action_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      snooze_count INT NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_dose_logs_medicine ON medicine_dose_logs(medicine_id, scheduled_at);
+  `);
+  medicineScheduleReady = true;
+}
+
+function parseWeekDaysField(val: unknown): number[] {
+  if (Array.isArray(val)) {
+    return val.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n >= 1 && n <= 7);
+  }
+  if (typeof val === "string" && val.trim().length > 0) {
+    return val
+      .split(",")
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 7);
+  }
+  return [];
+}
+
+function parseCustomDatesField(val: unknown): string[] {
+  if (Array.isArray(val)) {
+    return val.map((x) => String(x).trim()).filter((s) => s.length > 0);
+  }
+  if (typeof val === "string" && val.trim().length > 0) {
+    return val
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+  }
+  return [];
+}
+
+function formatDateOnly(val: unknown): string | null {
+  if (!val) return null;
+  if (val instanceof Date) return val.toISOString().substring(0, 10);
+  const s = String(val).trim();
+  return s.length >= 10 ? s.substring(0, 10) : null;
+}
+
 function toMedicineDto(r: any) {
   return {
     id: String(r.id),
@@ -804,35 +1381,88 @@ function toMedicineDto(r: any) {
     takenToday: Boolean(r.taken_today),
     familyMemberId: r.family_member_id ? String(r.family_member_id) : null,
     memberName: r.member_name || "Self / Family",
+    frequencyType: (r.frequency_type || "DAILY").toUpperCase(),
+    startDate: formatDateOnly(r.start_date),
+    endDate: formatDateOnly(r.end_date),
+    durationDays: r.duration_days != null ? Number(r.duration_days) : null,
+    weekDays: parseWeekDaysField(r.week_days),
+    monthDay: r.month_day != null ? Number(r.month_day) : null,
+    customIntervalDays: r.custom_interval_days != null ? Number(r.custom_interval_days) : null,
+    customDates: parseCustomDatesField(r.custom_dates),
   };
 }
 
 app.get("/api/v1/medicines", async (c) => {
   const auth = c.get("auth" as never) as AuthContext;
-  const res = await pool.query(
-    `SELECT m.*, fm.full_name AS member_name,
-            EXISTS (
-              SELECT 1 FROM medicine_logs ml
-              WHERE ml.medicine_id = m.id AND ml.taken_at::date = CURRENT_DATE
-            ) AS taken_today
-     FROM medicines m
-     LEFT JOIN family_members fm ON fm.id = m.family_member_id
-     WHERE m.household_id = $1
-     ORDER BY m.id DESC`,
-    [auth.householdId]
-  );
+  await ensureMedicineScheduleSchema();
+  const isMember = normalizeRole(auth.householdRole) === "FAMILY_MEMBER";
+  const res = isMember
+    ? await pool.query(
+        `SELECT m.*, fm.full_name AS member_name,
+                EXISTS (
+                  SELECT 1 FROM medicine_logs ml
+                  WHERE ml.medicine_id = m.id AND ml.taken_at::date = CURRENT_DATE
+                ) AS taken_today
+         FROM medicines m
+         LEFT JOIN family_members fm ON fm.id = m.family_member_id
+         WHERE m.household_id = $1 AND m.family_member_id = $2
+         ORDER BY m.id DESC`,
+        [auth.householdId, auth.linkedMemberId ?? -1]
+      )
+    : await pool.query(
+        `SELECT m.*, fm.full_name AS member_name,
+                EXISTS (
+                  SELECT 1 FROM medicine_logs ml
+                  WHERE ml.medicine_id = m.id AND ml.taken_at::date = CURRENT_DATE
+                ) AS taken_today
+         FROM medicines m
+         LEFT JOIN family_members fm ON fm.id = m.family_member_id
+         WHERE m.household_id = $1
+         ORDER BY m.id DESC`,
+        [auth.householdId]
+      );
   return c.json({ items: res.rows.map(toMedicineDto) });
 });
 
+async function notifyMedicineTargets(householdId: number, familyMemberId: number | null, type: string) {
+  const targets = await getHouseholdAdminUserIds(householdId);
+  if (familyMemberId) {
+    const fmRes = await pool.query(
+      "SELECT linked_user_id FROM family_members WHERE id = $1 AND household_id = $2",
+      [familyMemberId, householdId]
+    );
+    const linked = fmRes.rows[0]?.linked_user_id ? Number(fmRes.rows[0].linked_user_id) : null;
+    if (linked) targets.push(linked);
+  }
+  await sendFcmDataToUsers(targets, { type });
+}
+
 app.post("/api/v1/medicines", async (c) => {
   const auth = c.get("auth" as never) as AuthContext;
+  if (!isAdminRole(auth.householdRole)) {
+    return c.json({ error: "Only family admins can add medicines." }, 403);
+  }
+  await ensureMedicineScheduleSchema();
   const b = await c.req.json().catch(() => ({}));
   const familyMemberId = b.familyMemberId ? Number(b.familyMemberId) : null;
+  const frequencyType = String(b.frequencyType || "DAILY").trim().toUpperCase();
+  const startDate = formatDateOnly(b.startDate);
+  const endDate = formatDateOnly(b.endDate);
+  const durationDays = b.durationDays != null ? Number(b.durationDays) : null;
+  const weekDaysArr = parseWeekDaysField(b.weekDays);
+  const weekDaysStr = weekDaysArr.length > 0 ? weekDaysArr.join(",") : null;
+  const monthDay = b.monthDay != null ? Number(b.monthDay) : null;
+  const customIntervalDays = b.customIntervalDays != null ? Number(b.customIntervalDays) : null;
+  const customDatesArr = parseCustomDatesField(b.customDates);
+  const customDatesStr = customDatesArr.length > 0 ? customDatesArr.join(",") : null;
+
   const res = await pool.query(
     `INSERT INTO medicines (
       name, dosage, time_of_day, stock_count, low_stock_threshold, active,
-      family_member_id, user_id, household_id, created_at, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW(),NOW()) RETURNING *`,
+      family_member_id, user_id, household_id,
+      frequency_type, start_date, end_date, duration_days, week_days, month_day, custom_interval_days, custom_dates,
+      created_at, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,NOW(),NOW()) RETURNING *`,
     [
       b.name || "Medicine",
       b.dosage || "",
@@ -843,6 +1473,14 @@ app.post("/api/v1/medicines", async (c) => {
       familyMemberId,
       auth.userId,
       auth.householdId,
+      frequencyType,
+      startDate,
+      endDate,
+      durationDays,
+      weekDaysStr,
+      monthDay,
+      customIntervalDays,
+      customDatesStr,
     ]
   );
   const r = res.rows[0];
@@ -854,6 +1492,7 @@ app.post("/api/v1/medicines", async (c) => {
     );
     if (fmRes.rows[0]?.full_name) memberName = fmRes.rows[0].full_name;
   }
+  await notifyMedicineTargets(auth.householdId, familyMemberId, "medicines_changed");
   return c.json(toMedicineDto({ ...r, member_name: memberName, taken_today: false }), 201);
 });
 
@@ -862,6 +1501,18 @@ app.post("/api/v1/medicines/:id/take", async (c) => {
   const id = Number(c.req.param("id"));
   const b = await c.req.json().catch(() => ({}));
   const taken = b.taken !== false;
+
+  const checkRes = await pool.query(
+    "SELECT id, family_member_id FROM medicines WHERE id = $1 AND household_id = $2",
+    [id, auth.householdId]
+  );
+  if (checkRes.rows.length === 0) return c.json({ error: "Medicine not found." }, 404);
+  if (
+    normalizeRole(auth.householdRole) === "FAMILY_MEMBER" &&
+    Number(checkRes.rows[0].family_member_id) !== auth.linkedMemberId
+  ) {
+    return c.json({ error: "Forbidden for this medicine." }, 403);
+  }
 
   if (taken) {
     await pool.query(
@@ -894,12 +1545,16 @@ app.post("/api/v1/medicines/:id/take", async (c) => {
      WHERE m.id = $1 AND m.household_id = $2`,
     [id, auth.householdId]
   );
+  await sendFcmDataToUsers(await getHouseholdAdminUserIds(auth.householdId), { type: "dose_logged" });
   if (res.rows.length === 0) return c.json({ taken });
   return c.json(toMedicineDto(res.rows[0]));
 });
 
 app.post("/api/v1/medicines/:id/restock", async (c) => {
   const auth = c.get("auth" as never) as AuthContext;
+  if (!isAdminRole(auth.householdRole)) {
+    return c.json({ error: "Only family admins can restock medicines." }, 403);
+  }
   const id = Number(c.req.param("id"));
   const b = await c.req.json().catch(() => ({}));
   const amount = Number(b.amount ?? 30);
@@ -924,6 +1579,9 @@ app.post("/api/v1/medicines/:id/restock", async (c) => {
 
 app.put("/api/v1/medicines/:id", async (c) => {
   const auth = c.get("auth" as never) as AuthContext;
+  if (!isAdminRole(auth.householdRole)) {
+    return c.json({ error: "Only family admins can update medicines." }, 403);
+  }
   const id = Number(c.req.param("id"));
   const b = await c.req.json().catch(() => ({}));
   await pool.query(
@@ -955,16 +1613,106 @@ app.put("/api/v1/medicines/:id", async (c) => {
     [id, auth.householdId]
   );
   if (res.rows.length === 0) return c.json({ error: "Medicine not found." }, 404);
+  const fmId = res.rows[0].family_member_id ? Number(res.rows[0].family_member_id) : null;
+  await notifyMedicineTargets(auth.householdId, fmId, "medicines_changed");
   return c.json(toMedicineDto(res.rows[0]));
 });
 
 app.delete("/api/v1/medicines/:id", async (c) => {
   const auth = c.get("auth" as never) as AuthContext;
+  if (!isAdminRole(auth.householdRole)) {
+    return c.json({ error: "Only family admins can delete medicines." }, 403);
+  }
+  const id = Number(c.req.param("id"));
+  const prev = await pool.query(
+    "SELECT family_member_id FROM medicines WHERE id = $1 AND household_id = $2",
+    [id, auth.householdId]
+  );
   await pool.query("DELETE FROM medicines WHERE id = $1 AND household_id = $2", [
-    Number(c.req.param("id")),
+    id,
     auth.householdId,
   ]);
+  const fmId = prev.rows[0]?.family_member_id ? Number(prev.rows[0].family_member_id) : null;
+  await notifyMedicineTargets(auth.householdId, fmId, "medicines_changed");
   return c.json({ deleted: true });
+});
+
+app.post("/api/v1/medicines/:id/dose-logs", async (c) => {
+  const auth = c.get("auth" as never) as AuthContext;
+  await ensureMedicineScheduleSchema();
+  const id = Number(c.req.param("id"));
+  const b = await c.req.json().catch(() => ({}));
+
+  const medRes = await pool.query(
+    "SELECT id, family_member_id FROM medicines WHERE id = $1 AND household_id = $2",
+    [id, auth.householdId]
+  );
+  if (medRes.rows.length === 0) {
+    return c.json({ error: "Medicine not found." }, 404);
+  }
+  if (
+    normalizeRole(auth.householdRole) === "FAMILY_MEMBER" &&
+    Number(medRes.rows[0].family_member_id) !== auth.linkedMemberId
+  ) {
+    return c.json({ error: "Forbidden for this medicine." }, 403);
+  }
+
+  const action = String(b.action || "COMPLETED").trim().toUpperCase();
+  if (!["COMPLETED", "SNOOZED", "MISSED"].includes(action)) {
+    return c.json({ error: "Invalid dose log action." }, 400);
+  }
+  const scheduledAt = b.scheduledAt ? new Date(b.scheduledAt) : new Date();
+  const snoozeCount = Number.isFinite(Number(b.snoozeCount)) ? Number(b.snoozeCount) : 0;
+  const familyMemberId = medRes.rows[0].family_member_id
+    ? Number(medRes.rows[0].family_member_id)
+    : null;
+
+  const ins = await pool.query(
+    `INSERT INTO medicine_dose_logs (
+      medicine_id, user_id, family_member_id, scheduled_at, action, action_at, snooze_count, created_at
+    ) VALUES ($1, $2, $3, $4, $5, NOW(), $6, NOW()) RETURNING *`,
+    [id, auth.userId, familyMemberId, scheduledAt, action, snoozeCount]
+  );
+  const row = ins.rows[0];
+  await sendFcmDataToUsers(await getHouseholdAdminUserIds(auth.householdId), { type: "dose_logged" });
+  return c.json({
+    id: String(row.id),
+    medicineId: String(row.medicine_id),
+    scheduledAt: new Date(row.scheduled_at).toISOString(),
+    action: row.action,
+    actionAt: new Date(row.action_at).toISOString(),
+    snoozeCount: Number(row.snooze_count ?? 0),
+  }, 201);
+});
+
+app.get("/api/v1/medicines/:id/dose-logs", async (c) => {
+  const auth = c.get("auth" as never) as AuthContext;
+  await ensureMedicineScheduleSchema();
+  const id = Number(c.req.param("id"));
+  const medRes = await pool.query(
+    "SELECT id FROM medicines WHERE id = $1 AND household_id = $2",
+    [id, auth.householdId]
+  );
+  if (medRes.rows.length === 0) {
+    return c.json({ error: "Medicine not found." }, 404);
+  }
+  const res = await pool.query(
+    `SELECT * FROM medicine_dose_logs
+     WHERE medicine_id = $1
+     ORDER BY scheduled_at DESC, id DESC
+     LIMIT 100`,
+    [id]
+  );
+  return c.json({
+    items: res.rows.map((row) => ({
+      id: String(row.id),
+      medicineId: String(row.medicine_id),
+      scheduledAt: new Date(row.scheduled_at).toISOString(),
+      action: row.action,
+      actionAt: new Date(row.action_at).toISOString(),
+      snoozeCount: Number(row.snooze_count ?? 0),
+    })),
+  });
 });
 
 // Appointments

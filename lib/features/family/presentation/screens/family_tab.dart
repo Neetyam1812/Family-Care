@@ -561,28 +561,30 @@ class _FamilyTabState extends State<FamilyTab> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.secondaryTeal,
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
+                if (AuthService.currentUser.id.isEmpty ||
+                    AuthService.currentUser.canManageFamily)
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.secondaryTeal,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
                     ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
+                    onPressed: _showAddMemberDialog,
+                    icon: const Icon(Icons.person_add_rounded, size: 18),
+                    label: Text(
+                      'add_member'.tr,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                      ),
                     ),
                   ),
-                  onPressed: _showAddMemberDialog,
-                  icon: const Icon(Icons.person_add_rounded, size: 18),
-                  label: Text(
-                    'add_member'.tr,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 13,
-                    ),
-                  ),
-                ),
               ],
             ),
 
@@ -771,22 +773,23 @@ class _FamilyTabState extends State<FamilyTab> {
                                         crossAxisAlignment:
                                             CrossAxisAlignment.start,
                                         children: [
-                                          Row(
+                                          Wrap(
+                                            spacing: 6,
+                                            runSpacing: 4,
+                                            crossAxisAlignment:
+                                                WrapCrossAlignment.center,
                                             children: [
-                                              Flexible(
-                                                child: Text(
-                                                  member.name,
-                                                  style: TextStyle(
-                                                    fontWeight: FontWeight.bold,
-                                                    fontSize: 16,
-                                                    color: textColor,
-                                                  ),
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
+                                              Text(
+                                                member.name,
+                                                style: TextStyle(
+                                                  fontWeight: FontWeight.bold,
+                                                  fontSize: 16,
+                                                  color: textColor,
                                                 ),
+                                                maxLines: 1,
+                                                overflow:
+                                                    TextOverflow.ellipsis,
                                               ),
-                                              const SizedBox(width: 8),
                                               StatusChip(
                                                 label:
                                                     member.bloodType.isNotEmpty
@@ -796,6 +799,18 @@ class _FamilyTabState extends State<FamilyTab> {
                                                 isFilled: true,
                                                 fontSize: 11,
                                               ),
+                                              if (member.accessStatus == 'INVITED')
+                                                const StatusChip(
+                                                  label: 'Invited',
+                                                  color: AppColors.warning,
+                                                  fontSize: 10,
+                                                )
+                                              else if (member.accessStatus == 'ACTIVE')
+                                                const StatusChip(
+                                                  label: 'App active',
+                                                  color: AppColors.success,
+                                                  fontSize: 10,
+                                                ),
                                             ],
                                           ),
                                           const SizedBox(height: 3),
@@ -887,6 +902,90 @@ class _FamilyTabState extends State<FamilyTab> {
                                             onPressed: () =>
                                                 _showRemoveMemberDialog(member),
                                           ),
+                                          if (currentUser.canManageFamily &&
+                                              member.accessStatus != 'NONE')
+                                            PopupMenuButton<String>(
+                                              padding: EdgeInsets.zero,
+                                              icon: const Icon(
+                                                Icons.more_vert_rounded,
+                                                size: 18,
+                                              ),
+                                              onSelected: (val) async {
+                                                if (val == 'resend') {
+                                                  final code =
+                                                      await FamilyService.resendInvite(
+                                                        member.id,
+                                                      );
+                                                  if (!context.mounted) return;
+                                                  ScaffoldMessenger.of(
+                                                    context,
+                                                  ).showSnackBar(
+                                                    SnackBar(
+                                                      content: Text(
+                                                        code != null
+                                                            ? 'Invite resent! Code: $code'
+                                                            : 'Could not resend invite.',
+                                                      ),
+                                                    ),
+                                                  );
+                                                } else if (val == 'show_code') {
+                                                  final code =
+                                                      FamilyService.getInviteCodeForMember(
+                                                        member.id,
+                                                      );
+                                                  if (!context.mounted) return;
+                                                  showDialog(
+                                                    context: context,
+                                                    builder: (c) => AlertDialog(
+                                                      title: const Text('Invite Code'),
+                                                      content: Text(
+                                                        code != null
+                                                            ? 'Share this 6-digit code with ${member.name}:\n\n$code'
+                                                            : 'Tap "Resend invite" to generate a fresh 6-digit invite code.',
+                                                      ),
+                                                      actions: [
+                                                        TextButton(
+                                                          onPressed: () =>
+                                                              Navigator.pop(c),
+                                                          child: const Text('OK'),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  );
+                                                } else if (val == 'remove_access') {
+                                                  final ok =
+                                                      await FamilyService.removeAppAccess(
+                                                        member.id,
+                                                      );
+                                                  if (!context.mounted) return;
+                                                  ScaffoldMessenger.of(
+                                                    context,
+                                                  ).showSnackBar(
+                                                    SnackBar(
+                                                      content: Text(
+                                                        ok
+                                                            ? 'App access removed for ${member.name}'
+                                                            : 'Failed to remove app access.',
+                                                      ),
+                                                    ),
+                                                  );
+                                                }
+                                              },
+                                              itemBuilder: (ctx) => const [
+                                                PopupMenuItem(
+                                                  value: 'resend',
+                                                  child: Text('Resend invite'),
+                                                ),
+                                                PopupMenuItem(
+                                                  value: 'show_code',
+                                                  child: Text('Show invite code'),
+                                                ),
+                                                PopupMenuItem(
+                                                  value: 'remove_access',
+                                                  child: Text('Remove app access'),
+                                                ),
+                                              ],
+                                            ),
                                         ],
                                       ],
                                     ),
@@ -995,12 +1094,16 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
   late final TextEditingController _phoneCtrl;
   late final TextEditingController _ageCtrl;
   late final TextEditingController _allergyCtrl;
+  late final TextEditingController _emailCtrl;
+  late final TextEditingController _accessPhoneCtrl;
 
   String _bloodGroup = 'O+';
   String _relation = 'Parent';
+  bool _giveAppAccess = false;
   String? _nameError;
   String? _phoneError;
   String? _ageError;
+  String? _accessError;
   bool _isSaving = false;
 
   @override
@@ -1010,6 +1113,8 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
     _phoneCtrl = TextEditingController();
     _ageCtrl = TextEditingController();
     _allergyCtrl = TextEditingController();
+    _emailCtrl = TextEditingController();
+    _accessPhoneCtrl = TextEditingController();
   }
 
   @override
@@ -1018,6 +1123,8 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
     _phoneCtrl.dispose();
     _ageCtrl.dispose();
     _allergyCtrl.dispose();
+    _emailCtrl.dispose();
+    _accessPhoneCtrl.dispose();
     super.dispose();
   }
 
@@ -1190,6 +1297,45 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
                   prefixIcon: Icon(Icons.warning_amber_rounded),
                 ),
               ),
+              const SizedBox(height: 10),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('Give app access'),
+                value: _giveAppAccess,
+                activeThumbColor: AppColors.secondaryTeal,
+                onChanged: (v) => setState(() {
+                  _giveAppAccess = v;
+                  _accessError = null;
+                }),
+              ),
+              if (_giveAppAccess) ...[
+                TextField(
+                  controller: _emailCtrl,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: const InputDecoration(
+                    labelText: 'Email (optional)',
+                    prefixIcon: Icon(Icons.email_outlined),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _accessPhoneCtrl,
+                  keyboardType: TextInputType.phone,
+                  decoration: const InputDecoration(
+                    labelText: 'Mobile with country code (optional)',
+                    hintText: '+91 98765 43210',
+                    prefixIcon: Icon(Icons.smartphone_rounded),
+                  ),
+                ),
+                if (_accessError != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    _accessError!,
+                    style: const TextStyle(fontSize: 12, color: AppColors.danger),
+                  ),
+                ],
+              ],
             ],
           ),
         ),
@@ -1232,6 +1378,22 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
                       hasError = true;
                     }
                   }
+                  final cleanAccessEmail = _emailCtrl.text.trim();
+                  final cleanAccessPhone = _accessPhoneCtrl.text.trim();
+                  if (_giveAppAccess) {
+                    if (cleanAccessEmail.isEmpty && cleanAccessPhone.isEmpty) {
+                      _accessError = 'Enter email or mobile number for app access';
+                      hasError = true;
+                    } else if (cleanAccessEmail.isNotEmpty &&
+                        !RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(cleanAccessEmail)) {
+                      _accessError = 'Enter a valid email address';
+                      hasError = true;
+                    } else if (cleanAccessPhone.isNotEmpty &&
+                        !FamilyMemberModel.isValidPhone(cleanAccessPhone)) {
+                      _accessError = 'Enter a valid mobile number with country code';
+                      hasError = true;
+                    }
+                  }
 
                   if (hasError) {
                     setState(() {});
@@ -1266,6 +1428,9 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
                       color: AppColors.secondaryTeal,
                       icon: Icons.person_rounded,
                       emergencyPhone: cleanPhone,
+                      email: cleanAccessEmail.isNotEmpty ? cleanAccessEmail : null,
+                      phone: cleanAccessPhone.isNotEmpty ? cleanAccessPhone : null,
+                      accessStatus: _giveAppAccess ? 'INVITED' : 'NONE',
                     ),
                   );
                   if (mounted) {

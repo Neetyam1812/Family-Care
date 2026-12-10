@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:familycare/core/constants/app_config.dart';
 import 'package:familycare/core/network/api_client.dart';
 import 'package:familycare/core/network/api_endpoints.dart';
+import 'package:familycare/core/network/fcm_service.dart';
 import 'package:familycare/core/network/realtime_sync_service.dart';
 import 'package:familycare/core/utils/id_utils.dart';
 import 'package:familycare/features/appointments/data/services/appointment_service.dart';
@@ -112,6 +113,7 @@ class AuthService {
   static const String _keyUserGender = 'fc_auth_user_gender';
   static const String _keyUserCity = 'fc_auth_user_city';
   static const String _keyUserCreatedAt = 'fc_auth_user_created_at';
+  static const String _keyLinkedMemberId = 'fc_auth_linked_member_id';
 
   static String? _pendingResetToken;
 
@@ -223,6 +225,9 @@ class AuthService {
     if (user.city != null) await prefs.setString('${_keyUserCity}_$uid', user.city!);
     if (user.avatarUrl != null) await prefs.setString('${_keyUserAvatar}_$uid', user.avatarUrl!);
     if (user.createdAt != null) await prefs.setString('${_keyUserCreatedAt}_$uid', user.createdAt!.toIso8601String());
+    if (user.linkedMemberId != null && user.linkedMemberId!.isNotEmpty) {
+      await prefs.setString('${_keyLinkedMemberId}_$uid', user.linkedMemberId!);
+    }
   }
 
   static Future<UserModel> _loadProfileForUser(
@@ -240,6 +245,7 @@ class AuthService {
     final storedCity = prefs.getString('${_keyUserCity}_$userId') ?? prefs.getString(_keyUserCity);
     final storedAvatar = prefs.getString('${_keyUserAvatar}_$userId') ?? prefs.getString(_keyUserAvatar);
     final storedCreated = prefs.getString('${_keyUserCreatedAt}_$userId') ?? prefs.getString(_keyUserCreatedAt);
+    final storedLinkedMemberId = prefs.getString('${_keyLinkedMemberId}_$userId') ?? prefs.getString(_keyLinkedMemberId);
 
     return UserModel(
       id: userId,
@@ -256,6 +262,7 @@ class AuthService {
       city: storedCity,
       avatarUrl: storedAvatar,
       createdAt: storedCreated != null ? DateTime.tryParse(storedCreated) : DateTime.now(),
+      linkedMemberId: storedLinkedMemberId,
     );
   }
 
@@ -274,6 +281,7 @@ class AuthService {
     String? city,
     DateTime? createdAt,
     String? householdId,
+    String? linkedMemberId,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final cleanEmail = email.trim();
@@ -326,6 +334,7 @@ class AuthService {
       city: city ?? cachedUser.city,
       avatarUrl: avatarUrl ?? cachedUser.avatarUrl,
       createdAt: createdAt ?? cachedUser.createdAt ?? DateTime.now(),
+      linkedMemberId: linkedMemberId ?? cachedUser.linkedMemberId,
     );
 
     await _cacheProfileLocally(user);
@@ -472,7 +481,7 @@ class AuthService {
     var res = await ApiClient.requestDetailed(
       ApiEndpoints.login,
       method: 'POST',
-      body: {'email': cleanEmail, 'password': password},
+      body: {'identifier': cleanEmail, 'email': cleanEmail, 'password': password},
       timeout: const Duration(seconds: 20),
     );
     // If Neon serverless isolate/DB was waking from sleep, retry once automatically
@@ -481,7 +490,7 @@ class AuthService {
       res = await ApiClient.requestDetailed(
         ApiEndpoints.login,
         method: 'POST',
-        body: {'email': cleanEmail, 'password': password},
+        body: {'identifier': cleanEmail, 'email': cleanEmail, 'password': password},
         timeout: const Duration(seconds: 25),
       );
     }
@@ -499,7 +508,9 @@ class AuthService {
       if (res.statusCode == 401) {
         message = 'Invalid email or password. Please try again.';
       } else if (res.statusCode == 403) {
-        if (code == 'account_inactive' || code == 'account_suspended') {
+        if (code == 'ACCOUNT_NOT_ACTIVATED') {
+          message = 'Account not activated yet. Tap "Activate account" below.';
+        } else if (code == 'account_inactive' || code == 'account_suspended') {
           message = 'Your account has been deactivated or suspended.';
         } else if (code == 'unverified' || code == 'email_not_verified') {
           message = 'Account not verified. Please check your email.';
@@ -538,7 +549,9 @@ class AuthService {
     String? phone = map['phone']?.toString();
     DateTime? createdAt;
     String? householdId = map['householdId']?.toString();
-    if (accessToken.isNotEmpty && ApiClient.testClient != null) {
+    String? linkedMemberId = map['familyMemberId']?.toString();
+    if (accessToken.isNotEmpty &&
+        (ApiClient.testClient != null || resolvedRole == 'FAMILY_MEMBER')) {
       final meRes = await ApiClient.requestDetailed(ApiEndpoints.me, token: accessToken);
       if (meRes.isSuccess && meRes.data is Map) {
         final me = Map<String, dynamic>.from(meRes.data as Map);
@@ -546,6 +559,7 @@ class AuthService {
         phone = me['phone']?.toString();
         createdAt = DateTime.tryParse(me['createdAt']?.toString() ?? '');
         householdId = me['householdId']?.toString();
+        linkedMemberId = me['familyMemberId']?.toString() ?? linkedMemberId;
       }
     }
 
@@ -560,11 +574,13 @@ class AuthService {
       token: accessToken,
       refreshToken: refreshToken,
       householdId: householdId,
+      linkedMemberId: linkedMemberId,
     );
 
     if (ApiClient.testClient != null) {
       await initUserData();
     } else {
+      unawaited(FcmService.init());
       unawaited(initUserData().catchError((e) {
         debugPrint('AuthService background initUserData error: $e');
       }));
@@ -665,6 +681,7 @@ class AuthService {
 
   static Future<void> signOut({bool keepLocalData = true, String? reasonMessage}) async {
     unawaited(RealtimeSyncService.disconnect());
+    unawaited(FcmService.unregisterOnLogout());
     SyncQueueService.stopPeriodicSync();
     final refreshToken = await _getRefreshToken();
     final accessToken = await getSessionToken();
@@ -743,6 +760,106 @@ class AuthService {
     unawaited(NotificationService.cancelAll());
 
     currentUserNotifier.value = _emptyUser;
+  }
+
+  static Future<Map<String, dynamic>> startInviteActivation(String identifier) async {
+    if (ApiClient.baseUrl.isEmpty) {
+      throw const AuthException('Server address is not configured.');
+    }
+    final res = await ApiClient.requestDetailed(
+      ApiEndpoints.inviteStart,
+      method: 'POST',
+      body: {'identifier': identifier.trim()},
+    );
+    if (!res.isSuccess || res.data is! Map) {
+      final code = res.data is Map ? res.data['error']?.toString() : null;
+      if (code == 'ALREADY_ACTIVATED' || res.statusCode == 409) {
+        throw const AuthException('Account is already activated. Please sign in.');
+      }
+      if (code == 'INVITE_EXPIRED' || res.statusCode == 410) {
+        throw const AuthException('Invite has expired. Ask your family admin to resend.');
+      }
+      if (code == 'INVITE_NOT_FOUND' || res.statusCode == 404) {
+        throw const AuthException('No invitation found for this email or mobile number.');
+      }
+      throw AuthException(res.errorMessage ?? 'Could not start invite activation.');
+    }
+    return Map<String, dynamic>.from(res.data as Map);
+  }
+
+  static Future<void> verifyInviteCode(String identifier, String code) async {
+    if (ApiClient.baseUrl.isEmpty) {
+      throw const AuthException('Server address is not configured.');
+    }
+    final res = await ApiClient.requestDetailed(
+      ApiEndpoints.inviteVerify,
+      method: 'POST',
+      body: {'identifier': identifier.trim(), 'code': code.trim()},
+    );
+    if (!res.isSuccess) {
+      final errCode = res.data is Map ? res.data['error']?.toString() : null;
+      if (errCode == 'ALREADY_ACTIVATED' || res.statusCode == 409) {
+        throw const AuthException('Account is already activated. Please sign in.');
+      }
+      if (errCode == 'INVITE_EXPIRED' || res.statusCode == 410) {
+        throw const AuthException('Invite has expired. Ask your family admin to resend.');
+      }
+      throw AuthException(res.errorMessage ?? 'Invalid 6-digit invite code.');
+    }
+  }
+
+  static Future<void> completeInviteActivation({
+    required String identifier,
+    required String code,
+    required String password,
+  }) async {
+    if (ApiClient.baseUrl.isEmpty) {
+      throw const AuthException('Server address is not configured.');
+    }
+    final res = await ApiClient.requestDetailed(
+      ApiEndpoints.inviteComplete,
+      method: 'POST',
+      body: {
+        'identifier': identifier.trim(),
+        'code': code.trim(),
+        'password': password,
+      },
+    );
+    if (!res.isSuccess || res.data is! Map) {
+      throw AuthException(res.errorMessage ?? 'Could not activate account.');
+    }
+    final map = Map<String, dynamic>.from(res.data as Map);
+    final accessToken = map['accessToken']?.toString() ?? '';
+    final refreshToken = map['refreshToken']?.toString();
+    final userId = map['userId']?.toString() ?? '';
+    final userEmail = map['email']?.toString() ?? identifier.trim();
+    final fullName = map['fullName']?.toString() ?? 'Family Member';
+    final role = _mapBackendRole(map['role']?.toString());
+    if (accessToken.isEmpty || userId.isEmpty) {
+      throw const AuthException('Invalid activation response from server.');
+    }
+
+    String? householdId = map['householdId']?.toString();
+    String? linkedMemberId = map['familyMemberId']?.toString();
+    final meRes = await ApiClient.requestDetailed(ApiEndpoints.me, token: accessToken);
+    if (meRes.isSuccess && meRes.data is Map) {
+      final me = Map<String, dynamic>.from(meRes.data as Map);
+      householdId = me['householdId']?.toString() ?? householdId;
+      linkedMemberId = me['familyMemberId']?.toString() ?? linkedMemberId;
+    }
+
+    await saveSession(
+      id: userId,
+      email: userEmail,
+      name: fullName,
+      role: role,
+      token: accessToken,
+      refreshToken: refreshToken,
+      householdId: householdId,
+      linkedMemberId: linkedMemberId,
+    );
+    await initUserData();
+    unawaited(FcmService.init());
   }
 
   static Future<void> sendPasswordResetOtp(String email) async {

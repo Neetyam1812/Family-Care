@@ -15,6 +15,10 @@ class FamilyMemberModel {
   final Color color;
   final IconData icon;
   final String emergencyPhone;
+  final String? email;
+  final String? phone;
+  final String? linkedUserId;
+  final String accessStatus; // 'NONE' | 'INVITED' | 'ACTIVE'
 
   /// Alias for the member's primary contact number.
   String get contactNumber => emergencyPhone;
@@ -61,6 +65,10 @@ class FamilyMemberModel {
     required this.color,
     required this.icon,
     this.emergencyPhone = '',
+    this.email,
+    this.phone,
+    this.linkedUserId,
+    this.accessStatus = 'NONE',
     this.hasTrackerBand = false,
     this.trackerBandModel,
     this.batteryLevel = 88,
@@ -154,6 +162,10 @@ class FamilyMemberModel {
           json['emergency_phone']?.toString() ??
           json['phone']?.toString() ??
           '',
+      email: json['email']?.toString(),
+      phone: json['phone']?.toString(),
+      linkedUserId: json['linkedUserId']?.toString(),
+      accessStatus: (json['accessStatus']?.toString() ?? 'NONE').toUpperCase(),
       hasTrackerBand: json['hasTrackerBand'] == true,
       trackerBandModel: json['trackerBandModel']?.toString(),
       batteryLevel: (json['batteryLevel'] is num)
@@ -194,6 +206,10 @@ class FamilyMemberModel {
       'icon': iconToKey(icon),
       'emergencyPhone': emergencyPhone,
       'contactNumber': emergencyPhone,
+      'email': email,
+      'phone': phone,
+      'linkedUserId': linkedUserId,
+      'accessStatus': accessStatus,
       'hasTrackerBand': hasTrackerBand,
       'trackerBandModel': trackerBandModel,
       'batteryLevel': batteryLevel,
@@ -223,6 +239,10 @@ class FamilyMemberModel {
     IconData? icon,
     String? emergencyPhone,
     String? contactNumber,
+    String? email,
+    String? phone,
+    String? linkedUserId,
+    String? accessStatus,
     bool? hasTrackerBand,
     String? trackerBandModel,
     int? batteryLevel,
@@ -249,6 +269,10 @@ class FamilyMemberModel {
       color: color ?? this.color,
       icon: icon ?? this.icon,
       emergencyPhone: contactNumber ?? emergencyPhone ?? this.emergencyPhone,
+      email: email ?? this.email,
+      phone: phone ?? this.phone,
+      linkedUserId: linkedUserId ?? this.linkedUserId,
+      accessStatus: accessStatus ?? this.accessStatus,
       hasTrackerBand: hasTrackerBand ?? this.hasTrackerBand,
       trackerBandModel: trackerBandModel ?? this.trackerBandModel,
       batteryLevel: batteryLevel ?? this.batteryLevel,

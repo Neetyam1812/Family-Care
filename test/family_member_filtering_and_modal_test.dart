@@ -266,19 +266,16 @@ void main() {
           await tester.tap(addPillFinder);
           await tester.pumpAndSettle();
 
-          // Modal is displayed
-          expect(find.byType(AlertDialog), findsOneWidget);
+          // Modal bottom sheet is displayed
           expect(find.byIcon(Icons.medication_rounded), findsWidgets);
-          expect(find.text('Add Daily Prescription'), findsOneWidget);
-          expect(find.text('Schedule Time Slot'), findsOneWidget);
-          expect(find.text('Family Member'), findsOneWidget);
-          expect(find.text('Save Dose'), findsOneWidget);
-          expect(find.text('Cancel'), findsOneWidget);
+          expect(find.text('Medicine name'), findsOneWidget);
+          expect(find.text('When'), findsOneWidget);
+          expect(find.text('Save medicine'), findsOneWidget);
 
           // Close modal
-          await tester.tap(find.text('Cancel'));
+          await tester.tap(find.byIcon(Icons.close_rounded).last);
           await tester.pumpAndSettle();
-          expect(find.byType(AlertDialog), findsNothing);
+          expect(find.text('Save medicine'), findsNothing);
         },
       );
     }
@@ -314,15 +311,15 @@ void main() {
       await tester.tap(addPillFinder);
       await tester.pumpAndSettle();
 
-      // Dialog is open
-      expect(find.byType(AlertDialog), findsOneWidget);
+      // Sheet is open
+      expect(find.text('Save medicine'), findsOneWidget);
 
       // Save a dose for Grandma Rose
-      final nameField = find.widgetWithText(TextField, 'Medication Name (e.g. Lisinopril)');
+      final nameField = find.widgetWithText(TextField, 'e.g. Paracetamol');
       await tester.enterText(nameField, 'Amlodipine');
       await tester.pump();
 
-      await tester.tap(find.text('Save Dose'));
+      await tester.tap(find.text('Save medicine'));
       await tester.pumpAndSettle();
 
       // Verify the new medicine is scheduled for Grandma Rose

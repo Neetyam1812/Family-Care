@@ -176,14 +176,13 @@ void main() {
       await tester.tap(find.text('Add Pill'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Add Daily Prescription'), findsOneWidget);
-      expect(find.text('Cancel'), findsOneWidget);
-      expect(find.text('Save Dose'), findsOneWidget);
+      expect(find.text('Medicine name'), findsOneWidget);
+      expect(find.text('Save medicine'), findsOneWidget);
 
-      // Tap Cancel to dismiss dialog
-      await tester.tap(find.text('Cancel'));
+      // Tap close icon to dismiss bottom sheet
+      await tester.tap(find.byIcon(Icons.close_rounded).last);
       await tester.pumpAndSettle();
-      expect(find.text('Add Daily Prescription'), findsNothing);
+      expect(find.text('Save medicine'), findsNothing);
 
       // Tap Book Doctor Quick Action
       await tester.ensureVisible(find.text('Book Doctor'));

@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:familycare/services/medicine_scan_service.dart';
 import 'package:familycare/core/constants/app_colors.dart';
 import 'package:familycare/core/network/api_client.dart';
 import 'package:familycare/core/utils/device_utils.dart';
@@ -574,10 +577,13 @@ class _DashboardTabState extends State<DashboardTab> {
               return Column(
                 children: slotMeds.map((med) {
                   return GestureDetector(
-                    onLongPress: () {
-                      DeviceUtils.hapticMedium();
-                      _showDeleteMedicineDialog(context, med);
-                    },
+                    onLongPress: (AuthService.currentUser.id.isEmpty ||
+                            AuthService.currentUser.isAdmin)
+                        ? () {
+                            DeviceUtils.hapticMedium();
+                            _showDeleteMedicineDialog(context, med);
+                          }
+                        : null,
                     child: Container(
                       margin: const EdgeInsets.only(bottom: 10),
                       padding: const EdgeInsets.symmetric(
@@ -703,6 +709,39 @@ class _DashboardTabState extends State<DashboardTab> {
                                   ),
                                   overflow: TextOverflow.ellipsis,
                                 ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  med.totalDays != null
+                                      ? '${med.scheduleLabel} • Day ${med.currentDay} of ${med.totalDays} • ${med.daysLeft} days left'
+                                      : med.scheduleLabel,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: subtextColor,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                if (med.totalDays != null && !med.isCourseCompleted) ...[
+                                  const SizedBox(height: 4),
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(2),
+                                    child: LinearProgressIndicator(
+                                      value: (med.currentDay ?? 1) / (med.totalDays ?? 1),
+                                      minHeight: 3,
+                                      backgroundColor: AppColors.secondaryTeal.withValues(alpha: 0.15),
+                                      valueColor: const AlwaysStoppedAnimation<Color>(
+                                        AppColors.secondaryTeal,
+                                      ),
+                                    ),
+                                  ),
+                                ] else if (med.isCourseCompleted) ...[
+                                  const SizedBox(height: 4),
+                                  StatusChip(
+                                    label: 'course_completed'.tr,
+                                    color: AppColors.success,
+                                    fontSize: 11,
+                                  ),
+                                ],
                               ],
                             ),
                           ),
@@ -963,17 +1002,20 @@ class _DashboardTabState extends State<DashboardTab> {
 
           Row(
             children: [
-              Expanded(
-                child: _buildActionShortcut(
-                  icon: Icons.medication_liquid_rounded,
-                  label: 'add_pill'.tr,
-                  color: AppColors.secondaryTeal,
-                  cardColor: cardColor,
-                  textColor: textColor,
-                  onTap: _showAddMedicineDialog,
+              if (AuthService.currentUser.id.isEmpty ||
+                  AuthService.currentUser.isAdmin) ...[
+                Expanded(
+                  child: _buildActionShortcut(
+                    icon: Icons.medication_liquid_rounded,
+                    label: 'add_pill'.tr,
+                    color: AppColors.secondaryTeal,
+                    cardColor: cardColor,
+                    textColor: textColor,
+                    onTap: _showAddMedicineDialog,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
+                const SizedBox(width: 10),
+              ],
               Expanded(
                 child: _buildActionShortcut(
                   icon: Icons.calendar_month_rounded,
@@ -1985,6 +2027,9 @@ class _AddMedicineDialogState extends State<_AddMedicineDialog> {
   late final TextEditingController _dosageCtrl;
   late final TextEditingController _stockCtrl;
   late final TextEditingController _instructionsCtrl;
+  late final TextEditingController _customIntervalCtrl;
+  late final TextEditingController _durationDaysCtrl;
+  final ImagePicker _picker = ImagePicker();
   static const List<({String slot, String time, String label})> _timeSlotOptions = [
     (slot: 'Morning', time: '8:00 AM', label: 'Morning (08:00 AM)'),
     (slot: 'Afternoon', time: '1:00 PM', label: 'Afternoon (01:00 PM)'),
@@ -2002,13 +2047,33 @@ class _AddMedicineDialogState extends State<_AddMedicineDialog> {
     'With Food',
     'Empty Stomach',
   ];
+  static const List<({String value, String label})> _frequencyOptions = [
+    (value: 'DAILY', label: 'Daily'),
+    (value: 'WEEKLY', label: 'Weekly'),
+    (value: 'MONTHLY', label: 'Monthly'),
+    (value: 'CUSTOM', label: 'Custom (Every N days)'),
+  ];
+  static const List<String> _weekDayLabels = [
+    'Mon',
+    'Tue',
+    'Wed',
+    'Thu',
+    'Fri',
+    'Sat',
+    'Sun',
+  ];
 
   late String _selectedSlotLabel;
   late TimeOfDay _selectedTime;
   String _selectedMealTiming = 'After Lunch';
+  String _frequencyType = 'DAILY';
+  final Set<int> _selectedWeekDays = {DateTime.now().weekday};
+  int _selectedMonthDay = DateTime.now().day;
+  bool _isOngoing = true;
   late final List<String> _availableMembers;
   late String _selectedMember;
   bool _isSaving = false;
+  bool _isScanning = false;
 
   String _formatTimeOfDay(TimeOfDay t) {
     final hour = t.hourOfPeriod == 0 ? 12 : t.hourOfPeriod;
@@ -2033,6 +2098,8 @@ class _AddMedicineDialogState extends State<_AddMedicineDialog> {
     _dosageCtrl = TextEditingController();
     _stockCtrl = TextEditingController(text: '30');
     _instructionsCtrl = TextEditingController(text: 'Take with water');
+    _customIntervalCtrl = TextEditingController(text: '2');
+    _durationDaysCtrl = TextEditingController(text: '7');
     _selectedSlotLabel = _timeSlotOptions.first.label;
     _selectedTime = _defaultTimeForSlotLabel(_selectedSlotLabel);
 
@@ -2064,7 +2131,79 @@ class _AddMedicineDialogState extends State<_AddMedicineDialog> {
     _dosageCtrl.dispose();
     _stockCtrl.dispose();
     _instructionsCtrl.dispose();
+    _customIntervalCtrl.dispose();
+    _durationDaysCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _scanMedicinePhoto(ImageSource source) async {
+    if (_isScanning || _isSaving) return;
+    try {
+      DeviceUtils.hapticLight();
+      final XFile? pickedFile = await _picker.pickImage(
+        source: source,
+        imageQuality: 85,
+        maxWidth: 1280,
+        maxHeight: 1280,
+      );
+      if (pickedFile == null || !mounted) return;
+
+      setState(() => _isScanning = true);
+      final result = await MedicineScanService.scanImage(File(pickedFile.path));
+      if (!mounted) return;
+
+      if (result.isEmpty ||
+          (result.medicineName.isEmpty && result.strength.isEmpty)) {
+        setState(() => _isScanning = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Could not read medicine details. Try a clearer photo or type manually.',
+            ),
+          ),
+        );
+        return;
+      }
+
+      DeviceUtils.hapticSuccess();
+      setState(() {
+        _isScanning = false;
+        if (result.medicineName.isNotEmpty) {
+          _nameCtrl.text = result.medicineName;
+        }
+        final dosageText = result.strength.isNotEmpty
+            ? (result.form != null
+                  ? '${result.strength} ${result.form}'
+                  : result.strength)
+            : (result.form ?? '');
+        if (dosageText.isNotEmpty) {
+          _dosageCtrl.text = dosageText;
+        }
+        if (result.instructions != null && result.instructions!.isNotEmpty) {
+          final lowerInst = result.instructions!.toLowerCase();
+          if (lowerInst.contains('before food')) {
+            _selectedMealTiming = 'Before Lunch';
+          } else if (lowerInst.contains('after food')) {
+            _selectedMealTiming = 'After Lunch';
+          }
+          if (lowerInst.contains('bedtime')) {
+            _selectedSlotLabel = _timeSlotOptions.last.label;
+            _selectedTime = _defaultTimeForSlotLabel(_selectedSlotLabel);
+          }
+          _instructionsCtrl.text = result.instructions!;
+        }
+      });
+    } catch (e) {
+      debugPrint('AddMedicineDialog photo scan error: $e');
+      if (mounted) {
+        setState(() => _isScanning = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not scan image. Please try again.'),
+          ),
+        );
+      }
+    }
   }
 
   @override
@@ -2148,6 +2287,66 @@ class _AddMedicineDialogState extends State<_AddMedicineDialog> {
             mainAxisSize: MainAxisSize.min,
             children: [
               const SizedBox(height: 4),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.secondaryTeal,
+                        side: const BorderSide(color: AppColors.secondaryTeal),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 11,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      onPressed: _isScanning
+                          ? null
+                          : () => _scanMedicinePhoto(ImageSource.camera),
+                      icon: _isScanning
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.camera_alt_rounded, size: 18),
+                      label: Text(
+                        _isScanning
+                            ? 'Scanning photo...'
+                            : 'Take photo of medicine',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton(
+                    tooltip: 'Choose from gallery',
+                    style: IconButton.styleFrom(
+                      backgroundColor: inputBg,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        side: BorderSide(color: borderColor),
+                      ),
+                    ),
+                    onPressed: _isScanning
+                        ? null
+                        : () => _scanMedicinePhoto(ImageSource.gallery),
+                    icon: const Icon(
+                      Icons.photo_library_outlined,
+                      color: AppColors.secondaryTeal,
+                      size: 20,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
               TextField(
                 controller: _nameCtrl,
                 style: TextStyle(color: textColor, fontSize: 14),
@@ -2297,6 +2496,130 @@ class _AddMedicineDialogState extends State<_AddMedicineDialog> {
                     _selectedMember = val ?? _availableMembers.first,
               ),
               const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: _frequencyType,
+                isExpanded: true,
+                dropdownColor: dialogBg,
+                style: TextStyle(color: textColor, fontSize: 14),
+                decoration: inputDecoration('Schedule Frequency'),
+                items: _frequencyOptions
+                    .map(
+                      (f) => DropdownMenuItem(
+                        value: f.value,
+                        child: Text(
+                          f.label,
+                          style: TextStyle(color: textColor),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    )
+                    .toList(),
+                onChanged: (val) {
+                  setState(() {
+                    _frequencyType = val ?? 'DAILY';
+                  });
+                },
+              ),
+              if (_frequencyType == 'WEEKLY') ...[
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: List.generate(7, (idx) {
+                      final dayNum = idx + 1;
+                      final selected = _selectedWeekDays.contains(dayNum);
+                      return FilterChip(
+                        label: Text(
+                          _weekDayLabels[idx],
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: selected ? Colors.white : textColor,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        selected: selected,
+                        selectedColor: AppColors.secondaryTeal,
+                        backgroundColor: inputBg,
+                        checkmarkColor: Colors.white,
+                        onSelected: (isOn) {
+                          setState(() {
+                            if (isOn) {
+                              _selectedWeekDays.add(dayNum);
+                            } else if (_selectedWeekDays.length > 1) {
+                              _selectedWeekDays.remove(dayNum);
+                            }
+                          });
+                        },
+                      );
+                    }),
+                  ),
+                ),
+              ] else if (_frequencyType == 'MONTHLY') ...[
+                const SizedBox(height: 10),
+                DropdownButtonFormField<int>(
+                  initialValue: _selectedMonthDay,
+                  isExpanded: true,
+                  dropdownColor: dialogBg,
+                  style: TextStyle(color: textColor, fontSize: 14),
+                  decoration: inputDecoration('Day of Month'),
+                  items: List.generate(31, (i) => i + 1)
+                      .map(
+                        (d) => DropdownMenuItem(
+                          value: d,
+                          child: Text(
+                            'Day $d of every month',
+                            style: TextStyle(color: textColor),
+                          ),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (val) {
+                    if (val != null) setState(() => _selectedMonthDay = val);
+                  },
+                ),
+              ] else if (_frequencyType == 'CUSTOM') ...[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _customIntervalCtrl,
+                  keyboardType: TextInputType.number,
+                  style: TextStyle(color: textColor, fontSize: 14),
+                  decoration: inputDecoration('Repeat every N days (e.g. 2)'),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      activeColor: AppColors.secondaryTeal,
+                      title: Text(
+                        'Ongoing (no end date)',
+                        style: TextStyle(fontSize: 13, color: textColor),
+                      ),
+                      value: _isOngoing,
+                      onChanged: (v) {
+                        setState(() => _isOngoing = v ?? true);
+                      },
+                    ),
+                  ),
+                  if (!_isOngoing)
+                    SizedBox(
+                      width: 96,
+                      child: TextField(
+                        controller: _durationDaysCtrl,
+                        keyboardType: TextInputType.number,
+                        style: TextStyle(color: textColor, fontSize: 14),
+                        decoration: inputDecoration('Days'),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
               TextField(
                 controller: _instructionsCtrl,
                 style: TextStyle(color: textColor, fontSize: 14),
@@ -2356,6 +2679,23 @@ class _AddMedicineDialogState extends State<_AddMedicineDialog> {
                     );
                     final matchedMember =
                         FamilyService.getMemberByName(_selectedMember);
+                    final now = DateTime.now();
+                    final startDateStr =
+                        '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+                    int? durationDays;
+                    String? endDateStr;
+                    if (!_isOngoing) {
+                      final parsedDays =
+                          int.tryParse(_durationDaysCtrl.text.trim()) ?? 7;
+                      durationDays = parsedDays < 1 ? 1 : parsedDays;
+                      final endDt = now.add(Duration(days: durationDays - 1));
+                      endDateStr =
+                          '${endDt.year.toString().padLeft(4, '0')}-${endDt.month.toString().padLeft(2, '0')}-${endDt.day.toString().padLeft(2, '0')}';
+                    }
+                    final customInterval = _frequencyType == 'CUSTOM'
+                        ? (int.tryParse(_customIntervalCtrl.text.trim()) ?? 2)
+                              .clamp(1, 365)
+                        : null;
                     final success = await MedicineService.addMedicine(
                       MedicineModel(
                         id: IdUtils.newUuid(),
@@ -2371,6 +2711,16 @@ class _AddMedicineDialogState extends State<_AddMedicineDialog> {
                         colorValue: matchedMember != null
                             ? matchedMember.color.toARGB32()
                             : 0xFF2563EB,
+                        frequencyType: _frequencyType,
+                        startDate: startDateStr,
+                        durationDays: durationDays,
+                        endDate: endDateStr,
+                        weekDays: _frequencyType == 'WEEKLY'
+                            ? (_selectedWeekDays.toList()..sort())
+                            : const [],
+                        monthDay:
+                            _frequencyType == 'MONTHLY' ? _selectedMonthDay : null,
+                        customIntervalDays: customInterval,
                       ),
                     );
                     if (mounted) {

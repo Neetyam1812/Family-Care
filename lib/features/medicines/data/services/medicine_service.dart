@@ -1,6 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
+import 'dart:isolate';
+import 'dart:ui';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart' show TimeOfDay, ValueNotifier, debugPrint;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -15,6 +19,9 @@ import 'package:familycare/features/notifications/data/services/notification_ser
 import 'package:familycare/services/sync_queue_service.dart';
 
 class MedicineService {
+  static const String isolatePortName = 'familycare_med_sync_port';
+  static ReceivePort? _isolateReceivePort;
+
   static String get _keyMedicines {
     final uid = AuthService.currentUser.id;
     return uid.isNotEmpty ? 'fc_medicines_$uid' : 'fc_medicines_v1';
@@ -40,8 +47,22 @@ class MedicineService {
       ValueNotifier<List<MedicineModel>>([]);
 
   static List<MedicineModel> get currentMedicines => List.unmodifiable(_medicines);
-  static int get totalDoses => _medicines.length;
-  static int get takenDoses => _medicines.where((m) => m.isTaken).length;
+  static List<MedicineModel> get myMedicines {
+    final user = AuthService.currentUser;
+    if (!user.isAdmin &&
+        user.linkedMemberId != null &&
+        user.linkedMemberId!.isNotEmpty) {
+      return _medicines
+          .where((m) => m.memberId == user.linkedMemberId)
+          .toList();
+    }
+    return List.unmodifiable(_medicines);
+  }
+
+  static int get totalDoses =>
+      myMedicines.where((m) => m.isDueOn(DateTime.now())).length;
+  static int get takenDoses =>
+      myMedicines.where((m) => m.isDueOn(DateTime.now()) && m.isTaken).length;
   static double get adherenceRate => totalDoses == 0 ? 0.0 : takenDoses / totalDoses;
 
   static String get _todayDate => DateTime.now().toIso8601String().substring(0, 10);
@@ -105,9 +126,48 @@ class MedicineService {
     return '08:00 AM';
   }
 
-  static Future<void> init() async {
+  static Future<void> init({bool isBackgroundIsolate = false}) async {
+    try {
+      if (!isBackgroundIsolate &&
+          !kIsWeb &&
+          !Platform.environment.containsKey('FLUTTER_TEST') &&
+          _isolateReceivePort == null) {
+        try {
+          IsolateNameServer.removePortNameMapping(isolatePortName);
+          _isolateReceivePort = ReceivePort()
+            ..listen((msg) {
+              if (msg == 'reload') {
+                unawaited(reloadFromStorage());
+              }
+            });
+          IsolateNameServer.registerPortWithName(
+            _isolateReceivePort!.sendPort,
+            isolatePortName,
+          );
+        } catch (e) {
+          debugPrint('MedicineService isolate port error: $e');
+        }
+      }
+
+      await reloadFromStorage();
+
+      await rolloverIfNewDay();
+      medicinesNotifier.value = List.of(_medicines);
+      if (!isBackgroundIsolate) {
+        unawaited(NotificationService.rescheduleAll());
+        if (ApiClient.hasActiveEndpoint && AuthService.currentUser.id.isNotEmpty) {
+          unawaited(fetchMedicines());
+        }
+      }
+    } catch (e) {
+      debugPrint('MedicineService init error: $e');
+    }
+  }
+
+  static Future<void> reloadFromStorage() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
       final jsonStr = prefs.getString(_keyMedicines);
 
       if (jsonStr != null && jsonStr.isNotEmpty) {
@@ -117,7 +177,8 @@ class MedicineService {
           ..addAll(decoded.map((e) {
             final med = MedicineModel.fromJson(Map<String, dynamic>.from(e as Map));
             final parsedTime = parseTimeFromLabel(med.slot);
-            final effectiveTime = (parsedTime != null && parsedTime.isNotEmpty) ? parsedTime : med.time;
+            final effectiveTime =
+                (parsedTime != null && parsedTime.isNotEmpty) ? parsedTime : med.time;
             return med.copyWith(
               time: effectiveTime,
               slot: normalizeSlot(med.slot, time: effectiveTime),
@@ -127,16 +188,9 @@ class MedicineService {
         _medicines.clear();
         await prefs.setBool(_keySeeded, true);
       }
-
-      await rolloverIfNewDay();
-      medicinesNotifier.value = List.from(_medicines);
-      unawaited(NotificationService.rescheduleAll());
-
-      if (ApiClient.hasActiveEndpoint && AuthService.currentUser.id.isNotEmpty) {
-        unawaited(fetchMedicines());
-      }
+      medicinesNotifier.value = List.of(_medicines);
     } catch (e) {
-      debugPrint('MedicineService init error: $e');
+      debugPrint('MedicineService reloadFromStorage error: $e');
     }
   }
 
@@ -183,6 +237,7 @@ class MedicineService {
       }
       await prefs.setString(_keyLastRolloverDate, today);
       if (changed) await _persist();
+      unawaited(NotificationService.rescheduleAll());
     }
     await _recordAdherence(today);
   }
@@ -255,6 +310,27 @@ class MedicineService {
       instructions: existing?.instructions ?? 'Take as directed',
       colorValue: existing?.colorValue ?? (matchedMember?.color.toARGB32() ?? 0xFF2563EB),
       pharmacyPhone: existing?.pharmacyPhone ?? '',
+      frequencyType: (dto['frequencyType']?.toString() ?? existing?.frequencyType ?? 'DAILY').toUpperCase(),
+      startDate: dto['startDate']?.toString() ?? existing?.startDate,
+      durationDays: dto['durationDays'] is num
+          ? (dto['durationDays'] as num).toInt()
+          : int.tryParse(dto['durationDays']?.toString() ?? '') ?? existing?.durationDays,
+      endDate: dto['endDate']?.toString() ?? existing?.endDate,
+      weekDays: dto['weekDays'] is List
+          ? (dto['weekDays'] as List)
+              .map((e) => e is num ? e.toInt() : int.tryParse(e.toString()))
+              .whereType<int>()
+              .toList()
+          : (existing?.weekDays ?? const []),
+      monthDay: dto['monthDay'] is num
+          ? (dto['monthDay'] as num).toInt()
+          : int.tryParse(dto['monthDay']?.toString() ?? '') ?? existing?.monthDay,
+      customIntervalDays: dto['customIntervalDays'] is num
+          ? (dto['customIntervalDays'] as num).toInt()
+          : int.tryParse(dto['customIntervalDays']?.toString() ?? '') ?? existing?.customIntervalDays,
+      customDates: dto['customDates'] is List
+          ? (dto['customDates'] as List).map((e) => e.toString()).toList()
+          : (existing?.customDates ?? const []),
     );
   }
 
@@ -269,6 +345,14 @@ class MedicineService {
       'timeOfDay': _formatTimeForBackend(m.time, m.slot),
       'stockCount': m.remainingStock,
       'lowStockThreshold': 5,
+      'frequencyType': m.frequencyType,
+      if (m.startDate != null) 'startDate': m.startDate,
+      if (m.endDate != null) 'endDate': m.endDate,
+      if (m.durationDays != null) 'durationDays': m.durationDays,
+      if (m.weekDays.isNotEmpty) 'weekDays': m.weekDays,
+      if (m.monthDay != null) 'monthDay': m.monthDay,
+      if (m.customIntervalDays != null) 'customIntervalDays': m.customIntervalDays,
+      if (m.customDates.isNotEmpty) 'customDates': m.customDates,
     };
   }
 
@@ -375,6 +459,153 @@ class MedicineService {
     );
   }
 
+  static int _resolveMedicineIndex(
+    String id, {
+    String? name,
+    String? time,
+    String? forWhom,
+  }) {
+    final byId = _medicines.indexWhere((m) => m.id == id);
+    if (byId != -1) return byId;
+    if (name != null && name.trim().isNotEmpty) {
+      final cleanName = name.trim().toLowerCase();
+      final cleanTime = (time ?? '').trim().toUpperCase();
+      final cleanForWhom = (forWhom ?? '').trim().toLowerCase();
+      final byDetails = _medicines.indexWhere((m) {
+        if (m.name.trim().toLowerCase() != cleanName) return false;
+        if (cleanTime.isNotEmpty && m.time.trim().toUpperCase() != cleanTime) {
+          return false;
+        }
+        if (cleanForWhom.isNotEmpty &&
+            m.forWhom.trim().toLowerCase() != cleanForWhom) {
+          return false;
+        }
+        return true;
+      });
+      if (byDetails != -1) return byDetails;
+      return _medicines.indexWhere(
+        (m) => m.name.trim().toLowerCase() == cleanName,
+      );
+    }
+    return -1;
+  }
+
+  static Future<void> markTaken(
+    String id, {
+    String? name,
+    String? time,
+    String? forWhom,
+  }) async {
+    final index = _resolveMedicineIndex(
+      id,
+      name: name,
+      time: time,
+      forWhom: forWhom,
+    );
+    if (index == -1) return;
+
+    final med = _medicines[index];
+    final resolvedId = med.id;
+    if (!med.isTaken) {
+      final updatedStock = med.remainingStock > 0 ? med.remainingStock - 1 : 0;
+      _medicines[index] = med.copyWith(
+        isTaken: true,
+        takenOn: _todayDate,
+        remainingStock: updatedStock,
+      );
+      medicinesNotifier.value = List.of(_medicines);
+      await _persist();
+      await _recordAdherence(_todayDate);
+      try {
+        IsolateNameServer.lookupPortByName(isolatePortName)?.send('reload');
+      } catch (_) {}
+    }
+
+    if (ApiClient.hasActiveEndpoint && IdUtils.isServerId(resolvedId)) {
+      final token = await AuthService.getSessionToken();
+      if (token != null && token.isNotEmpty) {
+        final res = await ApiClient.requestDetailed(
+          ApiEndpoints.medicineTake(resolvedId),
+          method: 'POST',
+          body: {'taken': true},
+          token: token,
+        );
+        if (res.isSuccess && res.data is Map) {
+          final serverStock = (res.data['stockCount'] as num?)?.toInt();
+          final serverTaken = res.data['takenToday'] == true;
+          final currentIdx = _medicines.indexWhere((m) => m.id == resolvedId);
+          if (currentIdx != -1) {
+            _medicines[currentIdx] = _medicines[currentIdx].copyWith(
+              isTaken: serverTaken,
+              takenOn: serverTaken ? _todayDate : null,
+              remainingStock: serverStock ?? _medicines[currentIdx].remainingStock,
+            );
+            medicinesNotifier.value = List.of(_medicines);
+            await _persist();
+            try {
+              IsolateNameServer.lookupPortByName(isolatePortName)?.send('reload');
+            } catch (_) {}
+          }
+          SyncQueueService.lastOperationQueuedOffline = false;
+          return;
+        }
+        if (!res.isNetworkError) return;
+      }
+    }
+
+    await SyncQueueService.enqueue(
+      table: SyncTables.medicines,
+      action: 'upsert',
+      recordId: resolvedId,
+      payload: {'_action': 'take', 'taken': true},
+    );
+  }
+
+  static Future<void> logDoseEvent(
+    String medicineId,
+    String action,
+    DateTime scheduledAt,
+    int snoozeCount,
+  ) async {
+    final payload = {
+      'medicineId': medicineId,
+      'scheduledAt': scheduledAt.toUtc().toIso8601String(),
+      'action': action.toUpperCase(),
+      'snoozeCount': snoozeCount,
+    };
+
+    try {
+      if (ApiClient.hasActiveEndpoint && IdUtils.isServerId(medicineId)) {
+        final token = await AuthService.getSessionToken();
+        if (token != null && token.isNotEmpty) {
+          final res = await ApiClient.requestDetailed(
+            ApiEndpoints.medicineDoseLogs(medicineId),
+            method: 'POST',
+            body: {
+              'scheduledAt': payload['scheduledAt'],
+              'action': payload['action'],
+              'snoozeCount': payload['snoozeCount'],
+            },
+            token: token,
+          );
+          if (res.isSuccess) return;
+          if (!res.isNetworkError && res.statusCode != 404 && res.statusCode < 500) {
+            return;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('MedicineService.logDoseEvent error: $e');
+    }
+
+    await SyncQueueService.enqueue(
+      table: SyncTables.medicineDoseLogs,
+      action: 'upsert',
+      recordId: '${medicineId}_${scheduledAt.millisecondsSinceEpoch}_$action',
+      payload: payload,
+    );
+  }
+
   static Future<void> reorderMedicine(String id, {int refillQuantity = 30}) async {
     final index = _medicines.indexWhere((m) => m.id == id);
     if (index == -1) return;
@@ -448,7 +679,7 @@ class MedicineService {
     medicinesNotifier.value = List.from(_medicines);
     await _persist();
     await _recordAdherence(_todayDate);
-    unawaited(NotificationService.scheduleMedicine(medWithId));
+    unawaited(NotificationService.rescheduleAll());
 
     if (ApiClient.hasActiveEndpoint) {
       final token = await AuthService.getSessionToken();
@@ -494,7 +725,7 @@ class MedicineService {
     medicinesNotifier.value = List.from(_medicines);
     await _persist();
     await _recordAdherence(_todayDate);
-    unawaited(NotificationService.cancelMedicine(id));
+    unawaited(NotificationService.rescheduleAll());
 
     if (ApiClient.hasActiveEndpoint && IdUtils.isServerId(id)) {
       final token = await AuthService.getSessionToken();
@@ -536,9 +767,11 @@ class MedicineService {
     String memberName, {
     String? memberId,
   }) {
-    if (memberName == 'All' || memberName == 'All Family') return _medicines;
+    final today = DateTime.now();
+    final dueToday = myMedicines.where((m) => m.isDueOn(today)).toList();
+    if (memberName == 'All' || memberName == 'All Family') return dueToday;
     final clean = memberName.trim().toLowerCase();
-    return _medicines.where((m) {
+    return dueToday.where((m) {
       if (memberId != null && memberId.isNotEmpty && m.memberId == memberId) {
         return true;
       }
@@ -552,7 +785,9 @@ class MedicineService {
     String? memberId,
   }) {
     final targetSlot = normalizeSlot(slot);
-    return _medicines.where((m) {
+    final today = DateTime.now();
+    return myMedicines.where((m) {
+      if (!m.isDueOn(today)) return false;
       final slotMatch = m.slot == targetSlot;
       if (!slotMatch) return false;
       if (memberFilter == null || memberFilter == 'All' || memberFilter == 'All Family') {

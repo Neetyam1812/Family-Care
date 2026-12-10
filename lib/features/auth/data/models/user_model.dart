@@ -10,6 +10,7 @@ class UserModel {
   final String? gender;
   final String? city;
   final DateTime? createdAt;
+  final String? linkedMemberId;
 
   const UserModel({
     required this.id,
@@ -23,12 +24,15 @@ class UserModel {
     this.gender,
     this.city,
     this.createdAt,
+    this.linkedMemberId,
   });
 
   /// Whether this user has administrative authority to manage the family group.
   bool get canManageFamily =>
       role.trim().toUpperCase() == 'FAMILY_ADMIN' ||
       role.trim().toUpperCase() == 'ADMIN';
+
+  bool get isAdmin => canManageFamily;
 
   /// Friendly display label for user role.
   String get friendlyRoleLabel {
@@ -70,6 +74,8 @@ class UserModel {
       gender: json['gender']?.toString(),
       city: json['city']?.toString(),
       createdAt: parseDate(json['createdAt'] ?? json['created_at']),
+      linkedMemberId: json['familyMemberId']?.toString() ??
+          json['linkedMemberId']?.toString(),
     );
   }
 
@@ -86,6 +92,8 @@ class UserModel {
       'gender': gender,
       'city': city,
       'createdAt': createdAt?.toIso8601String(),
+      'linkedMemberId': linkedMemberId,
+      'familyMemberId': linkedMemberId,
     };
   }
 
@@ -101,6 +109,7 @@ class UserModel {
     String? gender,
     String? city,
     DateTime? createdAt,
+    String? linkedMemberId,
   }) {
     return UserModel(
       id: id ?? this.id,
@@ -114,6 +123,7 @@ class UserModel {
       gender: gender ?? this.gender,
       city: city ?? this.city,
       createdAt: createdAt ?? this.createdAt,
+      linkedMemberId: linkedMemberId ?? this.linkedMemberId,
     );
   }
 }

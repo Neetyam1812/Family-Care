@@ -30,12 +30,16 @@ class _EditMemberDialogWidgetState extends State<_EditMemberDialogWidget> {
   late final TextEditingController _phoneCtrl;
   late final TextEditingController _ageCtrl;
   late final TextEditingController _allergyCtrl;
+  late final TextEditingController _emailCtrl;
+  late final TextEditingController _accessPhoneCtrl;
   late String _bloodGroup;
   late String _relation;
+  bool _giveAppAccess = false;
 
   String? _nameError;
   String? _phoneError;
   String? _ageError;
+  String? _accessError;
   bool _isSaving = false;
 
   @override
@@ -53,6 +57,10 @@ class _EditMemberDialogWidgetState extends State<_EditMemberDialogWidget> {
     _allergyCtrl = TextEditingController(
       text: widget.member.allergies.join(', '),
     );
+    _emailCtrl = TextEditingController(text: widget.member.email ?? '');
+    _accessPhoneCtrl = TextEditingController(text: widget.member.phone ?? '');
+    _giveAppAccess = widget.member.accessStatus == 'INVITED' ||
+        widget.member.accessStatus == 'ACTIVE';
 
     const bloodTypes = ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'];
     _bloodGroup = bloodTypes.contains(widget.member.bloodType)
@@ -78,6 +86,8 @@ class _EditMemberDialogWidgetState extends State<_EditMemberDialogWidget> {
     _phoneCtrl.dispose();
     _ageCtrl.dispose();
     _allergyCtrl.dispose();
+    _emailCtrl.dispose();
+    _accessPhoneCtrl.dispose();
     super.dispose();
   }
 
@@ -91,6 +101,7 @@ class _EditMemberDialogWidgetState extends State<_EditMemberDialogWidget> {
       _nameError = null;
       _phoneError = null;
       _ageError = null;
+      _accessError = null;
     });
 
     if (cleanName.isEmpty) {
@@ -110,6 +121,23 @@ class _EditMemberDialogWidgetState extends State<_EditMemberDialogWidget> {
       final ageVal = int.tryParse(cleanAge);
       if (ageVal == null || ageVal < 0 || ageVal > 130) {
         _ageError = 'Enter a valid age (0-130)';
+        hasError = true;
+      }
+    }
+
+    final cleanAccessEmail = _emailCtrl.text.trim();
+    final cleanAccessPhone = _accessPhoneCtrl.text.trim();
+    if (_giveAppAccess) {
+      if (cleanAccessEmail.isEmpty && cleanAccessPhone.isEmpty) {
+        _accessError = 'Enter email or mobile number for app access';
+        hasError = true;
+      } else if (cleanAccessEmail.isNotEmpty &&
+          !RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(cleanAccessEmail)) {
+        _accessError = 'Enter a valid email address';
+        hasError = true;
+      } else if (cleanAccessPhone.isNotEmpty &&
+          !FamilyMemberModel.isValidPhone(cleanAccessPhone)) {
+        _accessError = 'Enter a valid mobile number with country code';
         hasError = true;
       }
     }
@@ -135,6 +163,11 @@ class _EditMemberDialogWidgetState extends State<_EditMemberDialogWidget> {
       bloodType: _bloodGroup,
       relation: _relation,
       allergies: allergies,
+      email: cleanAccessEmail.isNotEmpty ? cleanAccessEmail : widget.member.email,
+      phone: cleanAccessPhone.isNotEmpty ? cleanAccessPhone : widget.member.phone,
+      accessStatus: _giveAppAccess
+          ? (widget.member.accessStatus == 'ACTIVE' ? 'ACTIVE' : 'INVITED')
+          : 'NONE',
     );
 
     final success = await FamilyService.updateMember(updated);
@@ -312,6 +345,45 @@ class _EditMemberDialogWidgetState extends State<_EditMemberDialogWidget> {
                   labelText: 'Family Relationship',
                 ),
               ),
+              const SizedBox(height: 12),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('Give app access'),
+                value: _giveAppAccess,
+                activeThumbColor: AppColors.secondaryTeal,
+                onChanged: (v) => setState(() {
+                  _giveAppAccess = v;
+                  _accessError = null;
+                }),
+              ),
+              if (_giveAppAccess) ...[
+                TextField(
+                  controller: _emailCtrl,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: const InputDecoration(
+                    labelText: 'Email (optional)',
+                    prefixIcon: Icon(Icons.email_outlined),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _accessPhoneCtrl,
+                  keyboardType: TextInputType.phone,
+                  decoration: const InputDecoration(
+                    labelText: 'Mobile with country code (optional)',
+                    hintText: '+91 98765 43210',
+                    prefixIcon: Icon(Icons.smartphone_rounded),
+                  ),
+                ),
+                if (_accessError != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    _accessError!,
+                    style: const TextStyle(fontSize: 12, color: AppColors.danger),
+                  ),
+                ],
+              ],
               const SizedBox(height: 12),
               TextField(
                 controller: _allergyCtrl,
